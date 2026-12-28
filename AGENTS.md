@@ -38,3 +38,8 @@ Operational notes:
 - Failure modes worth knowing: a fetch error still publishes (`status:
   "error"`), a non-2xx publishes (`status: "http"`, body discarded). Neither
   stalls the queue.
+- **Tests:** `cargo test` — 45 tests, in-process harness
+  (`tests/common/mod.rs`). `TESTS.md` maps each SQLite testing lesson to its
+  test, documents the two real bugs the leak test found on first run
+  (late-worker token binding; Notify waker-None missed wake), and records
+  mutation results (`tools/mutation_test.py`).

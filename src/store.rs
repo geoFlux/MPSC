@@ -3,6 +3,7 @@
 //! channel and pulls full text on demand with `get_payload`.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use rusqlite::Connection;
@@ -24,6 +25,13 @@ pub struct StoredPayload {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    /// Test seam (SQLite-style fault injection, cf. `sqlite3_config`
+    /// malloc substitution): when `put_fail_at` > 0, `put` fails at the
+    /// Nth attempt (`put_fail_always == false`) or from the Nth attempt
+    /// onward (`true`). 0 = disabled. Production never sets these.
+    put_fail_at: AtomicUsize,
+    put_seq: AtomicUsize,
+    put_fail_always: AtomicBool,
 }
 
 impl Store {
@@ -47,10 +55,32 @@ impl Store {
         )?;
         Ok(Arc::new(Self {
             conn: Mutex::new(conn),
+            put_fail_at: AtomicUsize::new(0),
+            put_seq: AtomicUsize::new(0),
+            put_fail_always: AtomicBool::new(false),
         }))
     }
 
     pub async fn put(&self, p: &StoredPayload) -> rusqlite::Result<()> {
+        // Fault injection (test seam): see `set_put_fail_at`.
+        let at = self.put_fail_at.load(Ordering::SeqCst);
+        if at > 0 {
+            let seq = self.put_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let should_fail = if self.put_fail_always.load(Ordering::SeqCst) {
+                seq >= at
+            } else {
+                seq == at
+            };
+            if should_fail {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error {
+                        code: rusqlite::ffi::ErrorCode::SystemIoFailure, // SQLITE_IOERR
+                        extended_code: 0,
+                    },
+                    Some("injected: put failure".to_string()),
+                ));
+            }
+        }
         let conn = self.conn.lock().await;
         conn.execute(
             r#"INSERT OR REPLACE INTO payloads
@@ -99,5 +129,14 @@ impl Store {
             Some(Err(e)) => Err(e),
             None => Ok(None),
         }
+    }
+
+    /// Arm the `put` fault injection (test seam). `at` is the 1-based
+    /// attempt number that fails; `always` extends the failure to every
+    /// attempt from `at` onward. `at == 0` disarms.
+    pub fn set_put_fail_at(&self, at: usize, always: bool) {
+        self.put_seq.store(0, Ordering::SeqCst);
+        self.put_fail_always.store(always, Ordering::SeqCst);
+        self.put_fail_at.store(at, Ordering::SeqCst);
     }
 }

@@ -106,6 +106,12 @@ pub struct Counters {
     pub cancelled: AtomicUsize,
     /// Job id allocator (monotonic across generations).
     pub next_id: AtomicI64,
+    /// Worker tasks currently alive (spawned through the current or a
+    /// parked generation). Resource-leak tracking (SQLite lesson: the
+    /// harnesses track resources on every run): after a cancel lands and
+    /// every worker observes the cancelled token, this must return to 0;
+    /// a leaked worker would show up here on the next generation.
+    pub live_workers: AtomicUsize,
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +179,18 @@ struct RunningGuard {
 impl Drop for RunningGuard {
     fn drop(&mut self) {
         self.counters.running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// RAII holder for `live_workers` — decrements when the worker task exits
+/// (or unwinds), so a leaked worker is observable via `counters()`.
+struct WorkerGuard {
+    counters: Arc<Counters>,
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.counters.live_workers.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -258,9 +276,16 @@ impl<F: Fetcher> Pipeline<F> {
         {
             let mut spawned = self.workers_spawned.lock().await;
             if *spawned == 0 {
+                // Bind each worker to the generation token in effect at
+                // spawn time: a task first polled after cancel() swapped
+                // the token would otherwise bind to the new generation
+                // and linger as a late worker (leak, caught by
+                // three_generations_no_worker_leak).
+                let token = self.cancel.lock().await.clone();
                 for _ in 0..self.cfg.workers.max(1) {
                     let me = Arc::clone(self);
-                    tokio::spawn(me.worker_loop());
+                    let token = token.clone();
+                    tokio::spawn(async move { me.worker_loop(token).await });
                 }
                 *spawned = self.cfg.workers.max(1);
             }
@@ -383,14 +408,20 @@ impl<F: Fetcher> Pipeline<F> {
         )
     }
 
-    /// One producer: claim jobs until the generation is cancelled.
-    async fn worker_loop(self: Arc<Self>) {
-        let token = self.cancel.lock().await.clone();
+    /// One producer: claim jobs until the generation is cancelled. The
+    /// generation token is bound at spawn time (see `enqueue`) so a task
+    /// first polled after a cancel cannot bind to the new generation.
+    async fn worker_loop(self: Arc<Self>, token: CancellationToken) {
+        let _wg = WorkerGuard {
+            counters: Arc::clone(&self.counters),
+        };
+        self.counters.live_workers.fetch_add(1, Ordering::SeqCst);
         loop {
             // --- claim next job -------------------------------------
             let job = loop {
                 // Enable *before* locking the backlog so any notify_waiters
                 // landing after this point wakes us (no lost-wakeup window).
+                // `enable()` returns bool and registers synchronously.
                 let notified = self.notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
@@ -408,7 +439,17 @@ impl<F: Fetcher> Pipeline<F> {
                         if token.is_cancelled() {
                             return;
                         }
-                        notified.await;
+                        // Park on either wake source: the Notify broadcast
+                        // (enqueue/cancel) or the token itself. A waiter
+                        // registered via enable() carries no waker, and
+                        // notify_waiters pops waker-less waiters without
+                        // waking them (tokio notify.rs inner_notify_waiters)
+                        // — the token arm makes the park cancel-proof. The
+                        // loop top re-checks the token either way.
+                        tokio::select! {
+                            _ = notified => {}
+                            _ = token.cancelled() => {}
+                        }
                     }
                 }
             };

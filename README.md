@@ -2,7 +2,7 @@
 
 Decoupled **MPSC backpressure pipeline** for local LLM chat agents, served as
 a stdio MCP server (JSON-RPC 2.0, newline-delimited). Reference
-implementation of `PhotoSiftr/MPSC Back pressure LLM Pipeline/01_MPSC_Backpressure_Architecture_Spec.md`
+implementation of `AutoVetticAi/MPSC Back pressure LLM Pipeline/01_MPSC_Backpressure_Architecture_Spec.md`
 (v3 — Rust); companion guide: `02_Rust_MCP_Implementation_Guide.md` next to
 the spec.
 

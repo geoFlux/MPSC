@@ -13,19 +13,9 @@
 //!   cancel_queue(reason?)                  → early-exit steering
 //!   get_payload(job_id, max_chars?)        → full offloaded text from SQLite
 
-#[macro_export]
-macro_rules! logln {
-    ($($arg:tt)*) => {{
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let ms = SystemTime::now().duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis()).unwrap_or(0);
-        eprintln!("[{ms}] {}", format_args!($($arg)*));
-    }};
-}
-
-mod fetch;
-mod pipeline;
-mod store;
+// Modules (fetch, pipeline, store) and the logln! macro live in lib.rs
+// so integration tests can drive the pipeline in-process; main.rs is the
+// stdio transport only.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,9 +24,10 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use fetch::{HttpConfig, HttpFetcher, Summarizer};
-use pipeline::{Pipeline, PipelineConfig};
-use store::Store;
+use mpsc_mcp::fetch::{HttpConfig, HttpFetcher, Summarizer};
+use mpsc_mcp::logln;
+use mpsc_mcp::pipeline::{Pipeline, PipelineConfig};
+use mpsc_mcp::store::Store;
 
 // ------------------------------------------------------------------ config
 
@@ -91,7 +82,7 @@ impl Config {
             ring_cap: env_usize("BP_RING_CAP", 32),
             fetch_timeout: Duration::from_secs(env_u64("BP_FETCH_TIMEOUT_S", 15).max(1)),
             preview_chars: env_usize("BP_PREVIEW_CHARS", 1200),
-            max_body_bytes: env_u64("BP_MAX_BODY_BYTES", fetch::MAX_BODY_BYTES),
+            max_body_bytes: env_u64("BP_MAX_BODY_BYTES", mpsc_mcp::fetch::MAX_BODY_BYTES),
             user_agent: env_str(
                 "BP_USER_AGENT",
                 &format!("mpsc-mcp/{} (local research pipeline)", env!("CARGO_PKG_VERSION")),
