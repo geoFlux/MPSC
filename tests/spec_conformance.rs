@@ -329,6 +329,42 @@ async fn get_payload_max_chars_truncation() {
     cleanup_db(&db);
 }
 
+/// `workers` parameter over stdio: the report reflects the effective pool
+/// size (overriding the driver's BP_WORKERS=4), and the queue drains.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enqueue_workers_param_over_mcp() {
+    let mock = MockHttp::start().await;
+    let db = spec_db("workers-param");
+    let mut d = McpDriver::spawn(&db, &[]).await;
+
+    let rep = d
+        .tool("enqueue_downloads", json!({
+            "urls": [mock.url("/ok"), mock.url("/plain")],
+            "workers": 2,
+        }))
+        .await;
+    assert_eq!(rep["workers"], 2, "effective pool size in report: {rep}");
+    assert_eq!(rep["queued"], 2);
+
+    // A poll returns at the *first* item and takes whatever else is
+    // buffered — the second job may still be in flight, so poll in a
+    // loop (AGENTS.md: trickle arrival in small batches is normal).
+    let mut drained = 0;
+    for _ in 0..10 {
+        let poll = d
+            .tool("poll_completed", json!({ "max_items": 5, "wait_ms": 2000 }))
+            .await;
+        drained += poll["drained"].as_u64().unwrap_or(0);
+        if drained == 2 {
+            break;
+        }
+    }
+    assert_eq!(drained, 2, "both jobs drained");
+
+    d.shutdown().await;
+    cleanup_db(&db);
+}
+
 /// stdout hygiene (spec 01, Constraint 1): protocol frames only on stdout,
 /// logs on stderr, and every frame is exactly one line — the tool text is
 /// pretty-printed (its newlines are JSON-escaped inside the string, never

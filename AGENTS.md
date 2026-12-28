@@ -2,10 +2,13 @@
 
 This server exists so the chat model never blocks on I/O. The loop, in order:
 
-1. **Enqueue once.** `enqueue_downloads(urls, task_prompt?)` — any count;
-   returns `{queued, status:"running"}` immediately. The pool (default 10
-   workers) fetches in parallel; results land in a bounded ring (cap 32) and
-   drain **out of order**. Adding URLs to a running queue is fine.
+1. **Enqueue once.** `enqueue_downloads(urls, task_prompt?, workers?)` — any
+   count; returns `{queued, status:"running"}` immediately. The pool
+   (default 16 workers — `BP_WORKERS` env or the per-enqueue `workers`
+   override) fetches in parallel; results land in a bounded ring (cap 32)
+   and drain **out of order**. Adding URLs to a running queue is fine —
+   `workers` re-sizes the live pool (extra tasks spawn immediately; fewer
+   retire surplus tasks after their current job).
 2. **Poll in micro-batches.** `poll_completed(max_items=10..20, wait_ms=500..1500)`
    between turns. Each item is `{job_id, url, status, http_status, bytes,
    elapsed_ms, digest}`. A poll waits only for the *first* item and then
@@ -38,8 +41,12 @@ Operational notes:
 - Failure modes worth knowing: a fetch error still publishes (`status:
   "error"`), a non-2xx publishes (`status: "http"`, body discarded). Neither
   stalls the queue.
-- **Tests:** `cargo test` — 45 tests, in-process harness
+- **Tests:** `cargo test` — 49 tests, in-process harness
   (`tests/common/mod.rs`). `TESTS.md` maps each SQLite testing lesson to its
   test, documents the two real bugs the leak test found on first run
   (late-worker token binding; Notify waker-None missed wake), and records
   mutation results (`tools/mutation_test.py`).
+- **Pool size:** default 16 (`BP_WORKERS`); per-enqueue `workers` overrides
+  for the generation that enqueue spawns. Chosen by sweep
+  (`tools/worker_sweep.py`): 10→16 is +77% throughput with p95 27–34 ms;
+  ring 32 = 2× headroom over 16 workers. Sweep table in TESTS.md.

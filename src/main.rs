@@ -8,7 +8,7 @@
 //! (spec 01, Constraint 1).
 //!
 //! Tools:
-//!   enqueue_downloads(urls, task_prompt?)  → queue + respawn pool, return at once
+//!   enqueue_downloads(urls, task_prompt?, workers?)  → queue + size pool, return at once
 //!   poll_completed(max_items?, wait_ms?)   → single-reader ring drain
 //!   cancel_queue(reason?)                  → early-exit steering
 //!   get_payload(job_id, max_chars?)        → full offloaded text from SQLite
@@ -78,7 +78,7 @@ impl Config {
                     .join("payloads.db")
             });
         Self {
-            workers: env_usize("BP_WORKERS", 10),
+            workers: env_usize("BP_WORKERS", 16),
             ring_cap: env_usize("BP_RING_CAP", 32),
             fetch_timeout: Duration::from_secs(env_u64("BP_FETCH_TIMEOUT_S", 15).max(1)),
             preview_chars: env_usize("BP_PREVIEW_CHARS", 1200),
@@ -267,7 +267,8 @@ async fn call_tool(
                 return tool_error("urls: expected a non-empty array of strings");
             }
             let task_prompt = args.get("task_prompt").and_then(|v| v.as_str()).map(String::from);
-            let rep = pipe.enqueue(urls, task_prompt).await;
+            let workers = args.get("workers").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let rep = pipe.enqueue_workers(urls, task_prompt, workers).await;
             tool_text(json!(rep))
         }
         "poll_completed" => {
@@ -327,7 +328,8 @@ fn tool_defs() -> Value {
                 "type": "object",
                 "properties": {
                     "urls": { "type": "array", "items": { "type": "string" }, "description": "URLs to fetch (any count; the pool bounds concurrency, not the queue)." },
-                    "task_prompt": { "type": "string", "description": "Optional steering text for worker-level summarization (what the orchestrator cares about)." }
+                    "task_prompt": { "type": "string", "description": "Optional steering text for worker-level summarization (what the orchestrator cares about)." },
+                    "workers": { "type": "integer", "minimum": 1, "description": "Pool size for the generation this enqueue spawns (default: BP_WORKERS env). More → extra worker tasks spawn immediately; fewer → surplus workers retire after their current job. EnqueueReport.workers reports the effective pool size." }
                 },
                 "required": ["urls"],
                 "additionalProperties": false

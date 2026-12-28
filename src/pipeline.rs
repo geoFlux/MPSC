@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
+use tokio::sync::{mpsc, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::fetch::Summarizer;
@@ -116,7 +116,8 @@ pub struct Counters {
 
 #[derive(Debug, Clone)]
 pub struct PipelineConfig {
-    /// Bounded producer pool size (spec: K, default 10).
+    /// Default producer pool size (spec: K). Per-enqueue `workers`
+    /// overrides it for the generation that enqueue spawns.
     pub workers: usize,
     /// Ring capacity (spec: M, default 32).
     pub ring_cap: usize,
@@ -127,7 +128,7 @@ pub struct PipelineConfig {
 impl Default for PipelineConfig {
     fn default() -> Self {
         Self {
-            workers: 10,
+            workers: 16,
             ring_cap: 32,
             preview_chars: 1200,
         }
@@ -203,13 +204,18 @@ pub struct Pipeline<F: Fetcher + 'static> {
     task_prompt: Mutex<Option<String>>,
     backlog: Mutex<VecDeque<Job>>,
     notify: Arc<Notify>,
-    semaphore: Arc<Semaphore>,
     ring_tx: mpsc::Sender<JobResult>,
     ring_rx: Mutex<mpsc::Receiver<JobResult>>,
     /// Current generation's cancel token (swapped on cancel_queue).
     cancel: Mutex<CancellationToken>,
-    /// Workers spawned for the current generation (0 → respawn on enqueue).
-    workers_spawned: Mutex<usize>,
+    /// Target pool size (per-enqueue `workers` override, else config
+    /// default). Tasks spawn up to it and retire down to it; the live
+    /// worker counter is the source of truth for which way to move.
+    desired_workers: AtomicUsize,
+    /// How many surplus workers should retire. Set on shrink; consumed
+    /// at the top of a worker's loop iteration, before it claims, so a
+    /// retiring worker holds no job.
+    retire_budget: AtomicUsize,
     counters: Arc<Counters>,
 }
 
@@ -221,7 +227,7 @@ impl<F: Fetcher> Pipeline<F> {
         summarizer: Option<Arc<Summarizer>>,
     ) -> Arc<Self> {
         let (ring_tx, ring_rx) = mpsc::channel(cfg.ring_cap.max(1));
-        let semaphore = Arc::new(Semaphore::new(cfg.workers.max(1)));
+        let want = cfg.workers.max(1);
         Arc::new(Self {
             cfg,
             fetcher: Arc::new(fetcher),
@@ -230,11 +236,11 @@ impl<F: Fetcher> Pipeline<F> {
             task_prompt: Mutex::new(None),
             backlog: Mutex::new(VecDeque::new()),
             notify: Arc::new(Notify::new()),
-            semaphore,
             ring_tx,
             ring_rx: Mutex::new(ring_rx),
             cancel: Mutex::new(CancellationToken::new()),
-            workers_spawned: Mutex::new(0),
+            desired_workers: AtomicUsize::new(want),
+            retire_budget: AtomicUsize::new(0),
             counters: Arc::new(Counters::default()),
         })
     }
@@ -255,6 +261,24 @@ impl<F: Fetcher> Pipeline<F> {
         urls: Vec<String>,
         task_prompt: Option<String>,
     ) -> EnqueueReport {
+        self.enqueue_workers(urls, task_prompt, None).await
+    }
+
+    /// Queue URLs and size the pool. `workers` overrides the configured
+    /// size for the generation this enqueue spawns: extra tasks spawn
+    /// immediately; fewer retire surplus tasks (after their current
+    /// job). The live worker counter decides which way the pool moves.
+    ///
+    /// Takes `self: &Arc<Self>` because spawning workers hands each task
+    /// its own owned `Arc` (the worker loop lives as long as the
+    /// generation).
+    pub async fn enqueue_workers(
+        self: &Arc<Self>,
+        urls: Vec<String>,
+        task_prompt: Option<String>,
+        workers: Option<usize>,
+    ) -> EnqueueReport {
+        let want = workers.unwrap_or(self.cfg.workers).max(1);
         let n = urls.len();
         let backlog_total = {
             let mut b = self.backlog.lock().await;
@@ -272,23 +296,27 @@ impl<F: Fetcher> Pipeline<F> {
         if let Some(p) = task_prompt {
             *self.task_prompt.lock().await = Some(p);
         }
-        // Respawn pool if the previous generation was cancelled.
-        {
-            let mut spawned = self.workers_spawned.lock().await;
-            if *spawned == 0 {
-                // Bind each worker to the generation token in effect at
-                // spawn time: a task first polled after cancel() swapped
-                // the token would otherwise bind to the new generation
-                // and linger as a late worker (leak, caught by
-                // three_generations_no_worker_leak).
-                let token = self.cancel.lock().await.clone();
-                for _ in 0..self.cfg.workers.max(1) {
-                    let me = Arc::clone(self);
-                    let token = token.clone();
-                    tokio::spawn(async move { me.worker_loop(token).await });
-                }
-                *spawned = self.cfg.workers.max(1);
+        // --- pool sizing ----------------------------------------------
+        // Requests are sequential over stdio, so load-then-act is not
+        // racy in practice.
+        self.desired_workers.store(want, Ordering::SeqCst);
+        let live = self.counters.live_workers.load(Ordering::SeqCst);
+        if live < want {
+            // Spawn the shortfall, binding each task to the generation
+            // token in effect now: a task first polled after a cancel
+            // swapped the token would otherwise bind to the new
+            // generation and linger (leak, caught by
+            // three_generations_no_worker_leak).
+            let token = self.cancel.lock().await.clone();
+            for _ in live..want {
+                let me = Arc::clone(self);
+                let token = token.clone();
+                tokio::spawn(async move { me.worker_loop(token).await });
             }
+        } else if live > want {
+            // Shrink: surplus workers retire at the top of their next
+            // iteration, before claiming — they hold no job.
+            self.retire_budget.store(live - want, Ordering::SeqCst);
         }
         // Wake idle workers (they may be parked on an empty backlog).
         // Every worker enables its Notified future before locking the
@@ -298,7 +326,7 @@ impl<F: Fetcher> Pipeline<F> {
         EnqueueReport {
             queued: n,
             status: "running",
-            workers: self.cfg.workers.max(1),
+            workers: want,
             ring_capacity: self.cfg.ring_cap,
             backlog_total,
         }
@@ -384,10 +412,10 @@ impl<F: Fetcher> Pipeline<F> {
             self.counters.buffered.fetch_sub(flushed, Ordering::SeqCst);
         }
 
-        // Park the generation: next enqueue respawns.
-        *self.workers_spawned.lock().await = 0;
-        // Wake workers blocked on the (now empty) backlog so they observe
-        // the cancelled token and exit.
+        // Park the generation: workers observe the cancelled token and
+        // exit (live_workers → 0); the next enqueue spawns up to its
+        // requested size. Wake workers blocked on the (now empty)
+        // backlog so they observe the cancellation promptly.
         self.notify.notify_waiters();
 
         CancelReport {
@@ -408,6 +436,17 @@ impl<F: Fetcher> Pipeline<F> {
         )
     }
 
+    /// Consume one retire-budget slot (shrink). True → this worker
+    /// should exit. `try_update` keeps the budget from going negative
+    /// when several surplus workers retire at once.
+    fn try_retire(&self) -> bool {
+        self.retire_budget
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                if n > 0 { Some(n - 1) } else { None }
+            })
+            .is_ok()
+    }
+
     /// One producer: claim jobs until the generation is cancelled. The
     /// generation token is bound at spawn time (see `enqueue`) so a task
     /// first polled after a cancel cannot bind to the new generation.
@@ -417,6 +456,12 @@ impl<F: Fetcher> Pipeline<F> {
         };
         self.counters.live_workers.fetch_add(1, Ordering::SeqCst);
         loop {
+            // --- retire check (shrink) -------------------------------
+            // Surplus workers (live > desired) retire here, before
+            // claiming, so a retiring worker holds no job.
+            if self.try_retire() {
+                return;
+            }
             // --- claim next job -------------------------------------
             let job = loop {
                 // Enable *before* locking the backlog so any notify_waiters
@@ -437,6 +482,13 @@ impl<F: Fetcher> Pipeline<F> {
                     Some(j) => break j,
                     None => {
                         if token.is_cancelled() {
+                            return;
+                        }
+                        // Retire check (shrink) again: a woken worker with
+                        // budget pending retires here instead of parking —
+                        // a parked worker only re-checks on wake, and the
+                        // shrink's wake already fired.
+                        if self.try_retire() {
                             return;
                         }
                         // Park on either wake source: the Notify broadcast
@@ -462,8 +514,9 @@ impl<F: Fetcher> Pipeline<F> {
                 counters: Arc::clone(&self.counters),
             };
 
-            // Bounded pool: one permit per in-flight job.
-            let _permit = self.semaphore.acquire().await;
+            // Concurrency is bounded by the live task count (the retire
+            // check runs before claiming, so a retiring worker claims
+            // nothing); no separate semaphore.
 
             let started = Instant::now();
             let outcome = tokio::select! {

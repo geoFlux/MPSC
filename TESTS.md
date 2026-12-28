@@ -1,7 +1,7 @@
 # TESTS.md — the mpsc-mcp suite, and what SQLite's testing doc bought us
 
-Run: `cargo test` (debug). 45 tests: 7 lib unit + 11 anomaly + 11 boundaries
-+ 5 http_fetch + 10 spec_conformance + 1 stdio_smoke.
+Run: `cargo test` (debug). 49 tests: 7 lib unit + 11 anomaly + 14 boundaries
++ 5 http_fetch + 11 spec_conformance + 1 stdio_smoke.
 
 Harness lives in the repo (`tests/common/mod.rs`), all in-process Rust:
 
@@ -114,16 +114,46 @@ types) had no test until the kill demanded one — `/ctjson`
 (application/json) was added to the mock to catch it, exactly the
 mutation-testing loop the SQLite doc describes.
 
+## Default pool size — the sweep
+
+`tools/worker_sweep.py`: 200 jobs, 25 ms fixture latency, ring cap ≥ batch
+(isolates worker scaling). i9-13900KF, 32 logical processors.
+
+Ring 512 (workers isolated):
+
+| W | wall s | jobs/s | p50 ms | p95 ms | max ms |
+|---|--------|--------|--------|--------|--------|
+| 1 | 5.44 | 36.8 | 26 | 26 | 32 |
+| 2 | 2.72 | 73.4 | 26 | 26 | 33 |
+| 4 | 1.37 | 145.9 | 26 | 27 | 34 |
+| 8 | 0.69 | 289.6 | 26 | 27 | 35 |
+| 16 | 0.36 | 551.1 | 26 | 30 | 32 |
+| 32 | 0.20 | 998.3 | 26 | 35 | 35 |
+| 64 | 0.14 | 1408.5 | 26 | 35 | 36 |
+
+Ring 32 (the default window): same walls to within noise; W=64 dips to
+1297 jobs/s (occasional send-park when the ring fills). The window only
+binds when the reader is slower than the writers.
+
+Reading: throughput scales near-linearly (I/O-bound tasks — cores are not
+the limit); p50 is W-invariant (each job is an independent fetch); p95
+creeps 26→35 ms by W=64 and the fixture (Python HTTP server) is the
+bottleneck up there. **Default: 16** — 10→16 is +77% throughput with p95
+27–34 ms, ring 32 is 2× headroom over 16 workers, and on real networks the
+target's capacity binds before 32 does. The chat model overrides per
+enqueue (`workers: 32`) when the target is fast and the batch is large.
+
 ## Suite inventory
 
 - `tests/anomaly.rs` (11) — fault loops ×5, summarizer dead/success ×2,
   cancel race, generation leak ×1, conservation ×1, mixed outcomes ×1.
-- `tests/boundaries.rs` (11) — ring cap, K=1, wait_ms=0, max_items=1,
-  digest rule ×2, empty body, body cap, empty enqueue, churn, job ids.
+- `tests/boundaries.rs` (14) — ring cap, K=1, wait_ms=0, max_items=1,
+  digest rule ×2, empty body, body cap, empty enqueue, churn, job ids,
+  pool resize ×3 (spawn-up / shrink / default).
 - `tests/http_fetch.rs` (5) — content-type gating (incl. json collapse
   branch), non-2xx discard, connection error, mid-body chunk error,
   slow fixture full stack.
-- `tests/spec_conformance.rs` (10) — report contracts ×3, retrieval ×2,
-  protocol ×2, tool errors ×1, stdout hygiene ×1.
+- `tests/spec_conformance.rs` (11) — report contracts ×3, retrieval ×2,
+  protocol ×2, tool errors ×1, workers param over MCP ×1, stdout hygiene ×1.
 - `tests/stdio_smoke.rs` (1) — pre-existing lifecycle smoke.
 - lib unit (7) — pre-existing strip/digest/poll/cancel/backpressure.

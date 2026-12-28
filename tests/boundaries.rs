@@ -212,6 +212,88 @@ async fn big_batch_backpressure_churn() {
     );
 }
 
+// ------------------------------------------------------------- pool resize
+
+/// `workers` override: spawn up to the requested size, report reflects the
+/// effective pool, and a mid-generation grow spawns only the shortfall.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workers_param_spawns_up() {
+    let p = make_pipe(FaultyFetcher::new(), 2, 8, None, None);
+    let rep = p.enqueue_workers(urls(6, "job"), None, Some(5)).await;
+    assert_eq!(rep.workers, 5);
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            p.counters().live_workers.load(Ordering::SeqCst) == 5
+        })
+        .await,
+        "5 live workers"
+    );
+    let items = drain_all(&p, Duration::from_secs(25)).await;
+    assert_eq!(items.len(), 6);
+    // Mid-generation grow: the pool is idle-parked at 5; a second enqueue
+    // with workers=7 spawns the shortfall only.
+    let rep2 = p.enqueue_workers(vec!["extra".into()], None, Some(7)).await;
+    assert_eq!(rep2.workers, 7);
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            p.counters().live_workers.load(Ordering::SeqCst) == 7
+        })
+        .await
+    );
+    let items2 = drain_all(&p, Duration::from_secs(20)).await;
+    assert_eq!(items2.len(), 1);
+}
+
+/// Shrink: surplus workers retire at the top of their loop (after their
+/// current job); the shrunk pool still drains everything, and cancel
+/// afterwards still zeroes the pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workers_param_shrinks() {
+    let p = make_pipe(FaultyFetcher::new(), 1, 8, None, None);
+    p.enqueue_workers(urls(4, "a"), None, Some(4)).await;
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            p.counters().live_workers.load(Ordering::SeqCst) == 4
+        })
+        .await
+    );
+    // Shrink to 1: three retire; the survivor drains all six jobs.
+    p.enqueue_workers(urls(2, "b"), None, Some(1)).await;
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            p.counters().live_workers.load(Ordering::SeqCst) == 1
+        })
+        .await,
+        "shrunk to 1"
+    );
+    let items = drain_all(&p, Duration::from_secs(30)).await;
+    assert_eq!(items.len(), 6);
+    let rep = p.cancel(Some("done".into())).await;
+    assert_eq!(rep.flushed_from_ring, 0);
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            p.counters().live_workers.load(Ordering::SeqCst) == 0
+        })
+        .await
+    );
+}
+
+/// No override → the configured size, reported and spawned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workers_default_from_cfg() {
+    let p = make_pipe(FaultyFetcher::new(), 3, 8, None, None);
+    let rep = p.enqueue(urls(2, "j"), None).await;
+    assert_eq!(rep.workers, 3);
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            p.counters().live_workers.load(Ordering::SeqCst) == 3
+        })
+        .await
+    );
+    let items = drain_all(&p, Duration::from_secs(20)).await;
+    assert_eq!(items.len(), 2);
+}
+
 /// Job ids are monotonic across generations — the allocator never resets,
 /// so `get_payload` ids stay unique for the life of the DB.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

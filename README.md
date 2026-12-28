@@ -56,7 +56,7 @@ answered at **3.00 s vs 38.4 s serial (12.8×)**.
 
 | Var | Default | Meaning |
 |---|---|---|
-| `BP_WORKERS` | 10 | Bounded producer pool size (K) |
+| `BP_WORKERS` | 16 | Producer pool size (K); per-enqueue `workers` overrides it |
 | `BP_RING_CAP` | 32 | Ring capacity (M) — backpressure threshold |
 | `BP_FETCH_TIMEOUT_S` | 15 | Per-fetch timeout |
 | `BP_PREVIEW_CHARS` | 1200 | Ring-buffer digest size |
