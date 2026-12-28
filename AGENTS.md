@@ -1,0 +1,40 @@
+# mpsc-mcp — driving protocol for the chat model
+
+This server exists so the chat model never blocks on I/O. The loop, in order:
+
+1. **Enqueue once.** `enqueue_downloads(urls, task_prompt?)` — any count;
+   returns `{queued, status:"running"}` immediately. The pool (default 10
+   workers) fetches in parallel; results land in a bounded ring (cap 32) and
+   drain **out of order**. Adding URLs to a running queue is fine.
+2. **Poll in micro-batches.** `poll_completed(max_items=10..20, wait_ms=500..1500)`
+   between turns. Each item is `{job_id, url, status, http_status, bytes,
+   elapsed_ms, digest}`. A poll waits only for the *first* item and then
+   takes whatever else is already buffered — expect several small batches on
+   trickle arrival; that is normal, not a bug.
+3. **Read digests, not payloads.** Digests are ≤1200 chars. Call
+   `get_payload(job_id)` only when a digest is not enough — full text lives
+   in SQLite and every poll/get response costs context tokens.
+4. **Cancel on answer.** The moment a digest (or payload) answers the
+   question: `cancel_queue(reason)` and answer the user. In-flight fetches
+   abort, the backlog drops, unread ring slots flush. Do not drain the
+   remaining 986 jobs "for completeness" — the whole point is that they
+   never enter the context window.
+5. **Next enqueue respawns.** After a cancel, the pool is parked; the next
+   `enqueue_downloads` starts a fresh generation.
+
+Status fields: `remaining_in_flight` = queued + running (work not yet
+drainable); `buffered_in_ring` = completed, unread; `completed_total` =
+lifetime. `remaining_in_flight == 0 && buffered_in_ring == 0` → the queue is
+exhausted; stop polling.
+
+Operational notes:
+
+- stdout is JSON-RPC framing; **all logs go to stderr** (Strata child
+  process hygiene).
+- Worker-level summarization activates only when `BP_SUMMARIZER_URL` is set
+  (e.g. a llama.cpp server slot); otherwise digests are plain previews.
+- `task_prompt` steers summarization per enqueue — state what the reader
+  cares about ("find the Tricorn connection", "extract pricing terms").
+- Failure modes worth knowing: a fetch error still publishes (`status:
+  "error"`), a non-2xx publishes (`status: "http"`, body discarded). Neither
+  stalls the queue.

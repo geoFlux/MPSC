@@ -1,0 +1,22 @@
+[package]
+name = "mpsc-mcp"
+version = "0.1.0"
+edition = "2024"
+description = "Decoupled MPSC backpressure pipeline for local LLM chat agents — MCP server over stdio (JSON-RPC 2.0)"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "charset", "http2"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "io-std", "io-util"] }
+tokio-util = { version = "0.7", features = ["full"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full", "process", "io-util"] }
+
+[profile.release]
+lto = true

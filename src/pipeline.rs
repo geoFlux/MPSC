@@ -1,0 +1,712 @@
+//! RingBufferPipeline core.
+//!
+//! Topology (spec 01, §2):
+//!
+//! ```text
+//! [backlog VecDeque] ──pop──> K worker tasks (bounded pool)
+//!                                 │  fetch -> digest -> store offload
+//!                                 ▼
+//!                    MPSC bounded ring (tokio mpsc, cap M)
+//!                    send().await parks producers when full
+//!                                 │
+//!                                 ▼  single reader
+//!                    poll_completed(max_items, wait_ms) drain
+//! ```
+//!
+//! * Producers: K Tokio tasks pull jobs from the backlog; a worker that
+//!   finishes job #3 immediately claims job #11. Fast jobs never wait on
+//!   slow ones.
+//! * Ring: `tokio::sync::mpsc::channel(M)`. When the ring is full,
+//!   `send().await` parks the producer until the reader drains — that park
+//!   *is* the backpressure barrier.
+//! * Consumer: one reader (`poll_completed`) behind a `Mutex<Receiver>`,
+//!   first item under `timeout(wait_ms)`, remainder via `try_recv`.
+//! * Cancellation: `tokio_util::sync::CancellationToken`, one per
+//!   "generation". `cancel_queue` cancels the current token, drops the
+//!   backlog, flushes unread ring slots, and swaps in a fresh token so a
+//!   later `enqueue_downloads` respawns the pool.
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+use crate::fetch::Summarizer;
+use crate::store::{Store, StoredPayload};
+
+/// Result of one fetch attempt, fetcher-agnostic (injected for tests).
+#[derive(Debug, Clone)]
+pub enum FetchOutcome {
+    Ok {
+        http_status: u16,
+        bytes: u64,
+        text: String,
+    },
+    /// Non-2xx response; body discarded.
+    Http { http_status: u16, bytes: u64 },
+    Error { message: String },
+}
+
+/// Something that can turn a job into an outcome. `HttpFetcher` in
+/// production; `FakeFetcher` (delay table) in unit tests.
+///
+/// Boxed future rather than `async fn` in trait: the worker loop is
+/// `tokio::spawn`ed, and an AFIT's opaque future carries no `Send`
+/// guarantee across the spawn boundary.
+pub trait Fetcher: Send + Sync {
+    fn fetch<'a>(&'a self, job: &'a Job) -> Pin<Box<dyn Future<Output = FetchOutcome> + Send + 'a>>;
+}
+
+#[derive(Debug, Clone)]
+pub struct Job {
+    pub id: i64,
+    pub url: String,
+    pub enqueued_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    Ok,
+    Http,
+    Error,
+}
+
+/// One slot of the ring buffer. Deliberately compact: the full text was
+/// offloaded to SQLite; this is the 100–200 token digest the orchestrator
+/// reads (spec 01, Constraint 2).
+#[derive(Debug, Clone, Serialize)]
+pub struct JobResult {
+    pub job_id: i64,
+    pub url: String,
+    pub status: JobStatus,
+    pub http_status: Option<u16>,
+    pub bytes: Option<u64>,
+    pub elapsed_ms: u64,
+    pub digest: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Counters {
+    /// Jobs sitting in the backlog, not yet claimed.
+    pub queued: AtomicUsize,
+    /// Jobs currently held by a worker (fetching, summarizing, or parked
+    /// on a full ring).
+    pub running: AtomicUsize,
+    /// Completed results sitting unread in the ring buffer.
+    pub buffered: AtomicUsize,
+    /// Lifetime totals.
+    pub completed: AtomicUsize,
+    pub cancelled: AtomicUsize,
+    /// Job id allocator (monotonic across generations).
+    pub next_id: AtomicI64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PipelineConfig {
+    /// Bounded producer pool size (spec: K, default 10).
+    pub workers: usize,
+    /// Ring capacity (spec: M, default 32).
+    pub ring_cap: usize,
+    /// Max chars kept in the ring-buffer digest.
+    pub preview_chars: usize,
+}
+
+impl Default for PipelineConfig {
+    fn default() -> Self {
+        Self {
+            workers: 10,
+            ring_cap: 32,
+            preview_chars: 1200,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct EnqueueReport {
+    pub queued: usize,
+    pub status: &'static str,
+    pub workers: usize,
+    pub ring_capacity: usize,
+    pub backlog_total: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PollReport {
+    /// Drained entries, in arrival (out-of-order) sequence.
+    pub items: Vec<JobResult>,
+    pub drained: usize,
+    /// queued + running: work not yet in the reader's hands.
+    pub remaining_in_flight: usize,
+    pub buffered_in_ring: usize,
+    pub queued_in_backlog: usize,
+    pub running: usize,
+    pub completed_total: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CancelReport {
+    pub reason: Option<String>,
+    /// Jobs that were queued or running when the cancel landed.
+    pub cancelled_in_flight: usize,
+    /// Unread ring slots flushed (their payloads stay in SQLite).
+    pub flushed_from_ring: usize,
+    /// Backlog entries dropped (workers stopped claiming).
+    pub backlog_dropped: usize,
+    pub completed_total: usize,
+}
+
+/// RAII holder for the `running` counter. A worker increments on claim
+/// and the guard decrements on drop — including when the fetch future
+/// panics mid-flight (a panicked task would otherwise leak the count and
+/// strand the poll response at `running > 0` forever).
+struct RunningGuard {
+    counters: Arc<Counters>,
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.counters.running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub struct Pipeline<F: Fetcher + 'static> {
+    cfg: PipelineConfig,
+    fetcher: Arc<F>,
+    store: Option<Arc<Store>>,
+    summarizer: Option<Arc<Summarizer>>,
+    /// Optional steering text for worker-level summarization.
+    task_prompt: Mutex<Option<String>>,
+    backlog: Mutex<VecDeque<Job>>,
+    notify: Arc<Notify>,
+    semaphore: Arc<Semaphore>,
+    ring_tx: mpsc::Sender<JobResult>,
+    ring_rx: Mutex<mpsc::Receiver<JobResult>>,
+    /// Current generation's cancel token (swapped on cancel_queue).
+    cancel: Mutex<CancellationToken>,
+    /// Workers spawned for the current generation (0 → respawn on enqueue).
+    workers_spawned: Mutex<usize>,
+    counters: Arc<Counters>,
+}
+
+impl<F: Fetcher> Pipeline<F> {
+    pub fn new(
+        cfg: PipelineConfig,
+        fetcher: F,
+        store: Option<Arc<Store>>,
+        summarizer: Option<Arc<Summarizer>>,
+    ) -> Arc<Self> {
+        let (ring_tx, ring_rx) = mpsc::channel(cfg.ring_cap.max(1));
+        let semaphore = Arc::new(Semaphore::new(cfg.workers.max(1)));
+        Arc::new(Self {
+            cfg,
+            fetcher: Arc::new(fetcher),
+            store,
+            summarizer,
+            task_prompt: Mutex::new(None),
+            backlog: Mutex::new(VecDeque::new()),
+            notify: Arc::new(Notify::new()),
+            semaphore,
+            ring_tx,
+            ring_rx: Mutex::new(ring_rx),
+            cancel: Mutex::new(CancellationToken::new()),
+            workers_spawned: Mutex::new(0),
+            counters: Arc::new(Counters::default()),
+        })
+    }
+
+    pub fn counters(&self) -> &Arc<Counters> {
+        &self.counters
+    }
+
+    /// Queue URLs and (re)spawn the worker pool. Returns immediately —
+    /// the producers run as background tasks; results surface through
+    /// `poll`.
+    ///
+    /// Takes `self: &Arc<Self>` because spawning workers hands each task
+    /// its own owned `Arc` (the worker loop lives as long as the
+    /// generation).
+    pub async fn enqueue(
+        self: &Arc<Self>,
+        urls: Vec<String>,
+        task_prompt: Option<String>,
+    ) -> EnqueueReport {
+        let n = urls.len();
+        let backlog_total = {
+            let mut b = self.backlog.lock().await;
+            for url in urls {
+                let id = self.counters.next_id.fetch_add(1, Ordering::SeqCst);
+                b.push_back(Job {
+                    id,
+                    url,
+                    enqueued_at: Instant::now(),
+                });
+                self.counters.queued.fetch_add(1, Ordering::SeqCst);
+            }
+            b.len()
+        };
+        if let Some(p) = task_prompt {
+            *self.task_prompt.lock().await = Some(p);
+        }
+        // Respawn pool if the previous generation was cancelled.
+        {
+            let mut spawned = self.workers_spawned.lock().await;
+            if *spawned == 0 {
+                for _ in 0..self.cfg.workers.max(1) {
+                    let me = Arc::clone(self);
+                    tokio::spawn(me.worker_loop());
+                }
+                *spawned = self.cfg.workers.max(1);
+            }
+        }
+        // Wake idle workers (they may be parked on an empty backlog).
+        // Every worker enables its Notified future before locking the
+        // backlog, so a notify landing after the unlock still finds the
+        // item on re-check — no lost-wakeup window.
+        self.notify.notify_waiters();
+        EnqueueReport {
+            queued: n,
+            status: "running",
+            workers: self.cfg.workers.max(1),
+            ring_capacity: self.cfg.ring_cap,
+            backlog_total,
+        }
+    }
+
+    /// Single-reader drain. Waits up to `wait_ms` for the first completed
+    /// item, then takes up to `max_items` more that are already buffered.
+    pub async fn poll(&self, max_items: usize, wait_ms: u64) -> PollReport {
+        let mut items: Vec<JobResult> = Vec::new();
+        {
+            let mut rx = self.ring_rx.lock().await;
+            let first = if wait_ms > 0 {
+                tokio::time::timeout(Duration::from_millis(wait_ms), rx.recv())
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                rx.try_recv().ok()
+            };
+            if let Some(item) = first {
+                self.counters.buffered.fetch_sub(1, Ordering::SeqCst);
+                items.push(item);
+                while items.len() < max_items {
+                    match rx.try_recv() {
+                        Ok(item) => {
+                            self.counters.buffered.fetch_sub(1, Ordering::SeqCst);
+                            items.push(item);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        let drained = items.len();
+        let (queued, running, buffered, completed) = self.snapshot_counters();
+        PollReport {
+            items,
+            drained,
+            remaining_in_flight: queued + running,
+            buffered_in_ring: buffered,
+            queued_in_backlog: queued,
+            running,
+            completed_total: completed,
+        }
+    }
+
+    /// Early-exit steering: cancel the current generation, drop the
+    /// backlog, flush unread ring slots, arm a fresh token for the next
+    /// enqueue.
+    pub async fn cancel(&self, reason: Option<String>) -> CancelReport {
+        let (queued, running, _b, completed) = self.snapshot_counters();
+        let in_flight = queued + running;
+
+        // Swap in a fresh generation token and cancel the old one.
+        let old_token = {
+            let mut c = self.cancel.lock().await;
+            let old = c.clone();
+            *c = CancellationToken::new();
+            old
+        };
+        old_token.cancel();
+
+        // Drop the backlog: remaining jobs are pointless once the
+        // orchestrator has its answer.
+        let backlog_dropped = {
+            let mut b = self.backlog.lock().await;
+            let n = b.len();
+            b.clear();
+            n
+        };
+        self.counters.queued.fetch_sub(backlog_dropped, Ordering::SeqCst);
+        self.counters.cancelled.fetch_add(in_flight, Ordering::SeqCst);
+
+        // Flush unread ring slots (payloads already offloaded to SQLite).
+        let mut flushed = 0usize;
+        {
+            let mut rx = self.ring_rx.lock().await;
+            while rx.try_recv().is_ok() {
+                flushed += 1;
+            }
+        }
+        if flushed > 0 {
+            self.counters.buffered.fetch_sub(flushed, Ordering::SeqCst);
+        }
+
+        // Park the generation: next enqueue respawns.
+        *self.workers_spawned.lock().await = 0;
+        // Wake workers blocked on the (now empty) backlog so they observe
+        // the cancelled token and exit.
+        self.notify.notify_waiters();
+
+        CancelReport {
+            reason,
+            cancelled_in_flight: in_flight,
+            flushed_from_ring: flushed,
+            backlog_dropped,
+            completed_total: completed,
+        }
+    }
+
+    fn snapshot_counters(&self) -> (usize, usize, usize, usize) {
+        (
+            self.counters.queued.load(Ordering::SeqCst),
+            self.counters.running.load(Ordering::SeqCst),
+            self.counters.buffered.load(Ordering::SeqCst),
+            self.counters.completed.load(Ordering::SeqCst),
+        )
+    }
+
+    /// One producer: claim jobs until the generation is cancelled.
+    async fn worker_loop(self: Arc<Self>) {
+        let token = self.cancel.lock().await.clone();
+        loop {
+            // --- claim next job -------------------------------------
+            let job = loop {
+                // Enable *before* locking the backlog so any notify_waiters
+                // landing after this point wakes us (no lost-wakeup window).
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let popped = {
+                    let mut b = self.backlog.lock().await;
+                    if token.is_cancelled() {
+                        None
+                    } else {
+                        b.pop_front()
+                    }
+                };
+                match popped {
+                    Some(j) => break j,
+                    None => {
+                        if token.is_cancelled() {
+                            return;
+                        }
+                        notified.await;
+                    }
+                }
+            };
+
+            self.counters.queued.fetch_sub(1, Ordering::SeqCst);
+            self.counters.running.fetch_add(1, Ordering::SeqCst);
+            // Held until end of iteration (or panic unwind): a producer
+            // parked on a full ring is still in flight, not free.
+            let _run_guard = RunningGuard {
+                counters: Arc::clone(&self.counters),
+            };
+
+            // Bounded pool: one permit per in-flight job.
+            let _permit = self.semaphore.acquire().await;
+
+            let started = Instant::now();
+            let outcome = tokio::select! {
+                o = self.fetcher.fetch(&job) => o,
+                _ = token.cancelled() => {
+                    // Job abandoned mid-flight; cancel()'s in_flight
+                    // snapshot already counted it. Guard drops on continue.
+                    continue;
+                }
+            };
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+
+            // --- digest + offload ------------------------------------
+            let (status, http_status, bytes, digest) = match outcome {
+                FetchOutcome::Ok {
+                    http_status,
+                    bytes,
+                    text,
+                } => {
+                    let mut digest = crate::fetch::make_digest(&text, self.cfg.preview_chars);
+                    if let Some(sum) = self.summarize_if_enabled(&job, &text).await {
+                        digest = format!("{sum}\n\n— preview —\n{digest}");
+                    }
+                    if let Some(store) = &self.store {
+                        let sp = StoredPayload {
+                            job_id: job.id,
+                            url: job.url.clone(),
+                            status: "ok",
+                            http_status: Some(http_status as i64),
+                            bytes: bytes as i64,
+                            fetched_at_ms: now_ms(),
+                            elapsed_ms: elapsed_ms as i64,
+                            task_prompt: self.task_prompt.lock().await.clone(),
+                            text,
+                        };
+                        if let Err(e) = store.put(&sp).await {
+                            crate::logln!(
+                                "store put failed job={}: {e}",
+                                job.id
+                            );
+                        }
+                    }
+                    (JobStatus::Ok, Some(http_status), Some(bytes), digest)
+                }
+                FetchOutcome::Http { http_status, bytes } => (
+                    JobStatus::Http,
+                    Some(http_status),
+                    Some(bytes),
+                    format!("HTTP {http_status} (body discarded)"),
+                ),
+                FetchOutcome::Error { message } => (
+                    JobStatus::Error,
+                    None,
+                    None,
+                    format!("fetch error: {message}"),
+                ),
+            };
+
+            let result = JobResult {
+                job_id: job.id,
+                url: job.url.clone(),
+                status,
+                http_status,
+                bytes,
+                elapsed_ms,
+                digest,
+            };
+
+            // --- publish to the ring (backpressure point) -------------
+            // `completed` and `buffered` both count on successful publish:
+            // a producer parked on a full ring is `running`, not yet done.
+            let sent = tokio::select! {
+                r = self.ring_tx.send(result) => r.is_ok(),
+                _ = token.cancelled() => false,
+            };
+            if sent {
+                self.counters.completed.fetch_add(1, Ordering::SeqCst);
+                self.counters.buffered.fetch_add(1, Ordering::SeqCst);
+            }
+            // _run_guard drops here (or on panic/cancel unwind) → running--
+        }
+    }
+
+    async fn summarize_if_enabled(&self, job: &Job, text: &str) -> Option<String> {
+        let sum = self.summarizer.as_ref()?;
+        let prompt = self.task_prompt.lock().await.clone();
+        match sum.summarize(job, text, prompt.as_deref()).await {
+            Some(s) => Some(s),
+            None => {
+                crate::logln!("summarizer failed job={} — plain digest", job.id);
+                None
+            }
+        }
+    }
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// FakeFetcher: per-URL sleep table, optional failures.
+    struct FakeFetcher {
+        delays: HashMap<String, u64>,
+        fail: Vec<String>,
+    }
+
+    impl FakeFetcher {
+        fn new() -> Self {
+            Self {
+                delays: HashMap::new(),
+                fail: Vec::new(),
+            }
+        }
+        fn with(mut self, url: &str, delay_ms: u64) -> Self {
+            self.delays.insert(url.to_string(), delay_ms);
+            self
+        }
+        fn failing(mut self, url: &str) -> Self {
+            self.fail.push(url.to_string());
+            self
+        }
+    }
+
+    impl Fetcher for FakeFetcher {
+        fn fetch<'a>(
+            &'a self,
+            job: &'a Job,
+        ) -> Pin<Box<dyn Future<Output = FetchOutcome> + Send + 'a>> {
+            Box::pin(async move {
+                if let Some(d) = self.delays.get(&job.url) {
+                    tokio::time::sleep(Duration::from_millis(*d)).await;
+                }
+                if self.fail.iter().any(|f| f == &job.url) {
+                    FetchOutcome::Error {
+                        message: "fake boom".into(),
+                    }
+                } else {
+                    FetchOutcome::Ok {
+                        http_status: 200,
+                        bytes: job.url.len() as u64,
+                        text: format!("BODY of {} ({})", job.id, job.url),
+                    }
+                }
+            })
+        }
+    }
+
+    fn pipe(
+        f: FakeFetcher,
+        workers: usize,
+        ring_cap: usize,
+    ) -> Arc<Pipeline<FakeFetcher>> {
+        Pipeline::new(
+            PipelineConfig {
+                workers,
+                ring_cap,
+                preview_chars: 200,
+            },
+            f,
+            None,
+            None,
+        )
+    }
+
+    fn urls(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn out_of_order_arrival() {
+        // Three workers, three jobs with 300/100/200 ms delays.
+        // Enqueue order a,b,c → arrival order must be b,c,a.
+        // (Drain like a real orchestrator: poll repeatedly; each poll only
+        // sees what is buffered when its first item lands.)
+        let f = FakeFetcher::new()
+            .with("a", 300)
+            .with("b", 100)
+            .with("c", 200);
+        let p = pipe(f, 3, 32);
+        p.enqueue(urls(&["a", "b", "c"]), None).await;
+        let mut got: Vec<String> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while got.len() < 3 && Instant::now() < deadline {
+            let rep = p.poll(10, 500).await;
+            got.extend(rep.items.into_iter().map(|i| i.url));
+        }
+        assert_eq!(got, vec!["b".to_string(), "c".to_string(), "a".to_string()], "arrival order");
+        let (queued, running, buffered, completed) = p.snapshot_counters();
+        assert_eq!(completed, 3);
+        assert_eq!(queued + running + buffered, 0);
+    }
+
+    #[tokio::test]
+    async fn ring_backpressure_parks_producers() {
+        // Ring cap 2, two workers, five 50ms jobs, no polling.
+        // After all sleeps elapse: 2 items buffered, 2 workers parked on
+        // send().await, 1 job still in the backlog.
+        let f = FakeFetcher::new()
+            .with("j1", 50)
+            .with("j2", 50)
+            .with("j3", 50)
+            .with("j4", 50)
+            .with("j5", 50);
+        let p = pipe(f, 2, 2);
+        p.enqueue(urls(&["j1", "j2", "j3", "j4", "j5"]), None).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let (queued, running, buffered, completed) = p.snapshot_counters();
+        assert_eq!(buffered, 2, "ring holds exactly cap items");
+        assert_eq!(running, 2, "both workers parked on full ring");
+        assert_eq!(queued, 1, "one job waits in the backlog");
+        assert_eq!(completed, 2);
+
+        // Drain two → parked senders wake → next two flow.
+        let rep = p.poll(10, 300).await;
+        assert_eq!(rep.drained, 2);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let rep2 = p.poll(10, 300).await;
+        assert_eq!(rep2.drained + rep.drained, 4);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let rep3 = p.poll(10, 300).await;
+        assert_eq!(rep.drained + rep2.drained + rep3.drained, 5);
+        assert_eq!(p.snapshot_counters().3, 5);
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_generation_and_respawns() {
+        let f = FakeFetcher::new()
+            .with("s1", 2000)
+            .with("s2", 2000)
+            .with("s3", 2000)
+            .with("s4", 2000)
+            .with("s5", 2000)
+            .with("s6", 2000)
+            .with("z", 50);
+        let p = pipe(f, 2, 32);
+        p.enqueue(urls(&["s1", "s2", "s3", "s4", "s5", "s6"]), None)
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let rep = p.cancel(Some("early exit".into())).await;
+        assert_eq!(rep.cancelled_in_flight, 6, "2 running + 4 queued");
+        assert_eq!(rep.flushed_from_ring, 0);
+        assert_eq!(rep.backlog_dropped, 4);
+
+        // Nothing left; a poll comes back empty.
+        let poll = p.poll(10, 120).await;
+        assert_eq!(poll.drained, 0);
+        assert_eq!(poll.remaining_in_flight, 0);
+
+        // Fresh generation: workers respawn, new job flows.
+        p.enqueue(urls(&["z"]), None).await;
+        let poll = p.poll(10, 800).await;
+        assert_eq!(poll.drained, 1);
+        assert_eq!(poll.items[0].url, "z");
+    }
+
+    #[tokio::test]
+    async fn poll_timeout_returns_empty_when_idle() {
+        let p = pipe(FakeFetcher::new(), 2, 8);
+        let started = Instant::now();
+        let rep = p.poll(10, 120).await;
+        assert_eq!(rep.drained, 0);
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "poll should have waited ~120ms, waited {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn error_status_flows_through_ring() {
+        let f = FakeFetcher::new().failing("bad");
+        let p = pipe(f, 1, 8);
+        p.enqueue(urls(&["bad"]), None).await;
+        let rep = p.poll(10, 800).await;
+        assert_eq!(rep.drained, 1);
+        assert_eq!(rep.items[0].status, JobStatus::Error);
+        assert!(rep.items[0].digest.contains("fake boom"));
+    }
+}
