@@ -288,7 +288,7 @@ impl FaultyFetcher {
         }
     }
 
-    pub fn with(mut self, url: &str, delay_ms: u64) -> Self {
+    pub fn with(self, url: &str, delay_ms: u64) -> Self {
         self.delays.lock().unwrap().insert(url.to_string(), delay_ms);
         self
     }

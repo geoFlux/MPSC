@@ -8,9 +8,13 @@
 //! (spec 01, Constraint 1).
 //!
 //! Tools:
-//!   enqueue_downloads(urls, task_prompt?, workers?)  → queue + size pool, return at once
+//!   enqueue_downloads(urls, task_prompt?, workers?, on_error?, max_depth?,
+//!                     max_children?, tripwire_errors?, dedupe?)
+//!                                                      → queue + size pool + arm the crawl
 //!   poll_completed(max_items?, wait_ms?)   → single-reader ring drain
+//!   poll_until(when?, errors_at_least?, max_items?, wait_ms?) → condition-based wake
 //!   cancel_queue(reason?)                  → early-exit steering
+//!   pause_queue(reason?) / resume_queue    → suspend / resume in place
 //!   get_payload(job_id, max_chars?)        → full offloaded text from SQLite
 
 // Modules (fetch, pipeline, store) and the logln! macro live in lib.rs
@@ -26,7 +30,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use mpsc_mcp::fetch::{HttpConfig, HttpFetcher, Summarizer};
 use mpsc_mcp::logln;
-use mpsc_mcp::pipeline::{Pipeline, PipelineConfig};
+use mpsc_mcp::pipeline::{Pipeline, PipelineConfig, PollCondition};
+use mpsc_mcp::tree::{CrawlBudget, ErrorPolicy};
 use mpsc_mcp::store::Store;
 
 // ------------------------------------------------------------------ config
@@ -268,6 +273,34 @@ async fn call_tool(
             }
             let task_prompt = args.get("task_prompt").and_then(|v| v.as_str()).map(String::from);
             let workers = args.get("workers").and_then(|v| v.as_u64()).map(|n| n as usize);
+            // --- §6 crawl params (orchestrator-driven expansion) --------
+            // Any of these arms the crawl: the seen-set dedupes, the budget
+            // bounds the expansion, and the error policy governs failures.
+            let on_error = args.get("on_error").and_then(|v| v.as_str()).map(String::from);
+            let max_depth = args.get("max_depth").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let max_children = args.get("max_children").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let dedupe = args.get("dedupe").and_then(|v| v.as_bool()).unwrap_or(false);
+            if on_error.is_some() || max_depth.is_some() || max_children.is_some() || dedupe {
+                let policy = match on_error.as_deref() {
+                    Some("fail_fast") => ErrorPolicy::FailFast,
+                    Some("tripwire") => ErrorPolicy::Tripwire,
+                    _ => ErrorPolicy::Continue,
+                };
+                let mut tripwire = args
+                    .get("tripwire_errors")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                if matches!(policy, ErrorPolicy::Tripwire) && tripwire.is_none() {
+                    tripwire = Some(3); // sensible default threshold
+                }
+                pipe.configure_crawl(
+                    CrawlBudget { max_depth, max_children },
+                    policy,
+                    tripwire.unwrap_or(0),
+                    dedupe,
+                )
+                .await;
+            }
             let rep = pipe.enqueue_workers(urls, task_prompt, workers).await;
             tool_text(json!(rep))
         }
@@ -313,6 +346,38 @@ async fn call_tool(
                 Err(e) => tool_error(&format!("store read failed: {e}")),
             }
         }
+        "pause_queue" => {
+            pipe.pause();
+            let reason = args.get("reason").and_then(|v| v.as_str()).map(String::from);
+            logln!(
+                "queue paused{}",
+                reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default()
+            );
+            tool_text(json!({ "paused": true, "reason": reason }))
+        }
+        "resume_queue" => {
+            pipe.resume();
+            logln!("queue resumed");
+            tool_text(json!({ "paused": false }))
+        }
+        "poll_until" => {
+            let when = args.get("when").and_then(|v| v.as_str()).unwrap_or("any_item");
+            let cond = match when {
+                "drained" => PollCondition::Drained,
+                "errors" => {
+                    let n = args
+                        .get("errors_at_least")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1) as usize;
+                    PollCondition::ErrorsAtLeast(n)
+                }
+                _ => PollCondition::AnyItem,
+            };
+            let max_items = args.get("max_items").and_then(|v| v.as_u64()).unwrap_or(10).max(1) as usize;
+            let wait_ms = args.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(5000);
+            let rep = pipe.poll_until(cond, max_items, wait_ms).await;
+            tool_text(json!(rep))
+        }
         other => tool_error(&format!("unknown tool: {other}")),
     }
 }
@@ -323,13 +388,18 @@ fn tool_defs() -> Value {
     json!([
         {
             "name": "enqueue_downloads",
-            "description": "Queue URLs for background fetch. Returns immediately ({queued, status: \"running\"}) — a bounded pool of worker tasks fetches them in parallel and publishes compact results to a bounded ring buffer that poll_completed drains. Results arrive OUT OF ORDER: a worker that finishes job #3 immediately claims job #11, so fast jobs never wait on slow ones. Optional task_prompt steers per-job summarization when a summarizer is configured. When the ring fills, producers park until the reader drains (backpressure). Call again to add to a running queue.",
+            "description": "Queue URLs for background fetch. Returns immediately ({queued, status: \"running\"}) — a bounded pool of worker tasks fetches them in parallel and publishes compact results to a bounded ring buffer that poll_completed drains. Results arrive OUT OF ORDER: a worker that finishes job #3 immediately claims job #11, so fast jobs never wait on slow ones. Optional task_prompt steers per-job summarization when a summarizer is configured. When the ring fills, producers park until the reader drains (backpressure). Call again to add to a running queue. Optional §6 crawl params arm the dynamic task tree: on_error / max_depth / max_children / tripwire_errors set the error policy and budget; dedupe turns on the per-crawl seen-set (DOI + URL) so re-enqueued citations don't re-fetch.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "urls": { "type": "array", "items": { "type": "string" }, "description": "URLs to fetch (any count; the pool bounds concurrency, not the queue)." },
                     "task_prompt": { "type": "string", "description": "Optional steering text for worker-level summarization (what the orchestrator cares about)." },
-                    "workers": { "type": "integer", "minimum": 1, "description": "Pool size for the generation this enqueue spawns (default: BP_WORKERS env). More → extra worker tasks spawn immediately; fewer → surplus workers retire after their current job. EnqueueReport.workers reports the effective pool size." }
+                    "workers": { "type": "integer", "minimum": 1, "description": "Pool size for the generation this enqueue spawns (default: BP_WORKERS env). More → extra worker tasks spawn immediately; fewer → surplus workers retire after their current job. EnqueueReport.workers reports the effective pool size." },
+                    "on_error": { "type": "string", "enum": ["continue", "fail_fast", "tripwire"], "description": "Error policy for this crawl. continue: a failed fetch publishes as an item and the queue continues (default). fail_fast: the first error stops the generation (the ring keeps the error so it drains). tripwire: pause in place once tripwire_errors errors accumulate." },
+                    "max_depth": { "type": "integer", "minimum": 0, "description": "Model-decided depth cap: children deeper than this are not enqueued. Part of the crawl-local budget." },
+                    "max_children": { "type": "integer", "minimum": 1, "description": "Maximum total children the crawl may enqueue (crawl-local budget)." },
+                    "tripwire_errors": { "type": "integer", "minimum": 1, "description": "For on_error=tripwire: the error count that triggers an auto-pause (default 3)." },
+                    "dedupe": { "type": "boolean", "description": "Arm the per-crawl seen-set (DOI + URL): a child matching either key is skipped. Reset with cancel_queue." }
                 },
                 "required": ["urls"],
                 "additionalProperties": false
@@ -368,6 +438,40 @@ fn tool_defs() -> Value {
                     "max_chars": { "type": "integer", "minimum": 1, "description": "Cap on returned characters (default 24000)." }
                 },
                 "required": ["job_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "pause_queue",
+            "description": "Suspend the generation in place (§6.7): workers stop claiming at their next job boundary (in-flight fetches finish and publish), a running crawl suspends its generator, and the backlog holds. Suspend, not cancel — resume_queue picks up exactly where things stopped. Use when a tripwire fires or you want to think without losing work.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "reason": { "type": "string", "description": "Optional reason, recorded for the log." }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "resume_queue",
+            "description": "Resume a paused generation: wake the crawl drain and any workers parked on the pause notify. Pair with pause_queue.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "poll_until",
+            "description": "Condition-based wake (§6.7 monitoring). Like poll_completed, but waits until a condition holds (or wait_ms elapses) instead of just the first item: when=\"errors\" wakes once errors_at_least errors are observed, when=\"drained\" wakes once nothing is in flight and the ring is empty, when=\"any_item\" wakes on the first item. Returns the same PollReport shape. Use instead of polling in a loop while waiting for a tripwire or the crawl to finish.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "when": { "type": "string", "enum": ["any_item", "errors", "drained"], "description": "The wake condition (default any_item)." },
+                    "errors_at_least": { "type": "integer", "minimum": 1, "description": "For when=\"errors\": the error count to wait for." },
+                    "max_items": { "type": "integer", "minimum": 1, "description": "Max entries to drain (default 10)." },
+                    "wait_ms": { "type": "integer", "minimum": 0, "description": "Overall deadline (default 5000)." }
+                },
                 "additionalProperties": false
             }
         }

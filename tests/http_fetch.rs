@@ -26,6 +26,9 @@ async fn one_outcome(mock: &MockHttp, path: &str, cap: u64) -> FetchOutcome {
         id: 0,
         url: mock.url(path),
         enqueued_at: std::time::Instant::now(),
+        depth: 0,
+        parent_id: None,
+        doi: None,
     };
     f.fetch(&job).await
 }

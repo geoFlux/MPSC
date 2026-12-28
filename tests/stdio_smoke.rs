@@ -181,7 +181,7 @@ async fn stdio_end_to_end() {
     // notifications need no answer
     d.call_noreply("notifications/initialized", json!({})).await;
 
-    // 2. tools/list — four tools.
+    // 2. tools/list — seven tools (four original + the §6 trio).
     let list = d.call("tools/list", json!({})).await;
     let names: Vec<&str> = list["result"]["tools"]
         .as_array()
@@ -191,7 +191,15 @@ async fn stdio_end_to_end() {
         .collect();
     assert_eq!(
         names,
-        vec!["enqueue_downloads", "poll_completed", "cancel_queue", "get_payload"]
+        vec![
+            "enqueue_downloads",
+            "poll_completed",
+            "cancel_queue",
+            "get_payload",
+            "pause_queue",
+            "resume_queue",
+            "poll_until",
+        ]
     );
 
     // 3. enqueue six urls: two 5s slowpokes, one 100ms, plain, 404, big.

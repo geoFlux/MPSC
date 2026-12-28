@@ -19,3 +19,4 @@ macro_rules! logln {
 pub mod fetch;
 pub mod pipeline;
 pub mod store;
+pub mod tree;

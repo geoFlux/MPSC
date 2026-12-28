@@ -29,7 +29,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -39,6 +39,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::fetch::Summarizer;
 use crate::store::{Store, StoredPayload};
+use crate::tree::{CrawlBudget, ChildItem, ErrorPolicy, Generator, SeenSet, TaskError};
 
 /// Result of one fetch attempt, fetcher-agnostic (injected for tests).
 #[derive(Debug, Clone)]
@@ -68,6 +69,12 @@ pub struct Job {
     pub id: i64,
     pub url: String,
     pub enqueued_at: Instant,
+    /// §6 tree metadata — levels below the root (blast radius / budget).
+    pub depth: usize,
+    /// The job id that yielded this job, once known.
+    pub parent_id: Option<i64>,
+    /// DOI, when the child carried one (seen-set key).
+    pub doi: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -90,6 +97,11 @@ pub struct JobResult {
     pub bytes: Option<u64>,
     pub elapsed_ms: u64,
     pub digest: String,
+    /// §6 tree depth of the source job (blast radius).
+    pub depth: usize,
+    /// §6.7 error carrier — populated on a non-Ok outcome. The task puts
+    /// what it wants; the model classifies by reading it.
+    pub error: Option<TaskError>,
 }
 
 #[derive(Debug, Default)]
@@ -112,6 +124,8 @@ pub struct Counters {
     /// every worker observes the cancelled token, this must return to 0;
     /// a leaked worker would show up here on the next generation.
     pub live_workers: AtomicUsize,
+    /// Errors observed this generation — the tripwire + `poll_until` input.
+    pub errors: AtomicUsize,
 }
 
 #[derive(Debug, Clone)]
@@ -169,6 +183,19 @@ pub struct CancelReport {
     pub completed_total: usize,
 }
 
+/// A `poll_until` wake condition (§6.7 monitoring). The orchestrator says
+/// *what* to wait for instead of polling in a loop: errors crossing a
+/// threshold, the queue draining, or the first item.
+#[derive(Debug, Clone, Copy)]
+pub enum PollCondition {
+    /// Wake once at least `n` errors have been observed.
+    ErrorsAtLeast(usize),
+    /// Wake once nothing is in flight and the ring is empty.
+    Drained,
+    /// Wake on the first completed item.
+    AnyItem,
+}
+
 /// RAII holder for the `running` counter. A worker increments on claim
 /// and the guard decrements on drop — including when the fetch future
 /// panics mid-flight (a panicked task would otherwise leak the count and
@@ -216,6 +243,26 @@ pub struct Pipeline<F: Fetcher + 'static> {
     /// at the top of a worker's loop iteration, before it claims, so a
     /// retiring worker holds no job.
     retire_budget: AtomicUsize,
+
+    // ---- §6 dynamic task tree ----
+    /// Per-crawl seen-set (DOI + URL dedupe). Reset with the generation.
+    seen: Mutex<SeenSet>,
+    /// Crawl-local budget (model-decided depth, total children).
+    budget: Mutex<CrawlBudget>,
+    /// Active error policy (set per enqueue / crawl).
+    policy: Mutex<ErrorPolicy>,
+    /// Tripwire threshold — errors before auto-pause (§6.7).
+    tripwire_errors: AtomicUsize,
+    /// Pause flag — suspend in place (§6.7). Workers and the drain park.
+    paused: AtomicBool,
+    /// Seen-set armed: a plain enqueue pushes every URL; a crawl (or an
+    /// enqueue that opted in) dedupes against the seen-set.
+    dedupe: AtomicBool,
+    /// Wakes parked workers and the drain on resume.
+    pause_notify: Notify,
+    /// Children the crawl has enqueued (budget accounting).
+    crawl_spent: AtomicUsize,
+
     counters: Arc<Counters>,
 }
 
@@ -241,6 +288,16 @@ impl<F: Fetcher> Pipeline<F> {
             cancel: Mutex::new(CancellationToken::new()),
             desired_workers: AtomicUsize::new(want),
             retire_budget: AtomicUsize::new(0),
+
+            seen: Mutex::new(SeenSet::new()),
+            budget: Mutex::new(CrawlBudget::new()),
+            policy: Mutex::new(ErrorPolicy::default()),
+            tripwire_errors: AtomicUsize::new(0),
+            paused: AtomicBool::new(false),
+            dedupe: AtomicBool::new(false),
+            pause_notify: Notify::new(),
+            crawl_spent: AtomicUsize::new(0),
+
             counters: Arc::new(Counters::default()),
         })
     }
@@ -279,16 +336,46 @@ impl<F: Fetcher> Pipeline<F> {
         workers: Option<usize>,
     ) -> EnqueueReport {
         let want = workers.unwrap_or(self.cfg.workers).max(1);
-        let n = urls.len();
+        // --- §6 seen-set + budget filter -------------------------------
+        // Every URL becomes a depth-0 ChildItem; the per-crawl seen-set
+        // dedupes (DOI + URL) and the budget bounds the total. A fresh
+        // generation has an empty seen-set and an unbounded budget, so a
+        // plain enqueue passes everything (backward compatible).
+        let mut jobs: Vec<Job> = Vec::new();
+        {
+            let mut seen = self.seen.lock().await;
+            let budget = self.budget.lock().await;
+            let mut spent = self.crawl_spent.load(Ordering::SeqCst);
+            let dedupe = self.dedupe.load(Ordering::SeqCst);
+            for url in urls {
+                let child = ChildItem::url(url);
+                // Seen-set dedupe is a crawl feature: armed by the crawl
+                // (spawn_crawl / configure_crawl) or an opted-in enqueue. A
+                // plain enqueue pushes every URL (backward compatible).
+                if dedupe && !seen.insert_if_new(&child) {
+                    continue;
+                }
+                if !budget.allows(&child, spent) {
+                    break;
+                }
+                let id = self.counters.next_id.fetch_add(1, Ordering::SeqCst);
+                jobs.push(Job {
+                    id,
+                    url: child.url,
+                    enqueued_at: Instant::now(),
+                    depth: child.depth,
+                    parent_id: child.parent_id,
+                    doi: child.doi,
+                });
+                spent += 1;
+            }
+            self.crawl_spent.store(spent, Ordering::SeqCst);
+        }
+        let queued_n = jobs.len();
         let backlog_total = {
             let mut b = self.backlog.lock().await;
-            for url in urls {
-                let id = self.counters.next_id.fetch_add(1, Ordering::SeqCst);
-                b.push_back(Job {
-                    id,
-                    url,
-                    enqueued_at: Instant::now(),
-                });
+            for j in jobs {
+                b.push_back(j);
                 self.counters.queued.fetch_add(1, Ordering::SeqCst);
             }
             b.len()
@@ -324,7 +411,7 @@ impl<F: Fetcher> Pipeline<F> {
         // item on re-check — no lost-wakeup window.
         self.notify.notify_waiters();
         EnqueueReport {
-            queued: n,
+            queued: queued_n,
             status: "running",
             workers: want,
             ring_capacity: self.cfg.ring_cap,
@@ -412,6 +499,14 @@ impl<F: Fetcher> Pipeline<F> {
             self.counters.buffered.fetch_sub(flushed, Ordering::SeqCst);
         }
 
+        // --- §6 generation reset: a cancel ends the crawl, so the next
+        // enqueue starts fresh — clear the seen-set, crawl accounting,
+        // error count, and any pause.
+        self.seen.lock().await.clear();
+        self.crawl_spent.store(0, Ordering::SeqCst);
+        self.counters.errors.store(0, Ordering::SeqCst);
+        self.paused.store(false, Ordering::SeqCst);
+
         // Park the generation: workers observe the cancelled token and
         // exit (live_workers → 0); the next enqueue spawns up to its
         // requested size. Wake workers blocked on the (now empty)
@@ -461,6 +556,25 @@ impl<F: Fetcher> Pipeline<F> {
             // claiming, so a retiring worker holds no job.
             if self.try_retire() {
                 return;
+            }
+            // --- pause check (§6.7) -----------------------------------
+            // Suspend in place: a paused worker stops claiming (jobs already
+            // in flight finish and publish); it parks on the pause notify
+            // until `resume` or cancellation. Enable *before* the check so a
+            // resume landing mid-check still wakes us (no lost-wakeup
+            // window — same discipline as the backlog notify).
+            let pn = self.pause_notify.notified();
+            tokio::pin!(pn);
+            pn.as_mut().enable();
+            if self.paused.load(Ordering::SeqCst) && !token.is_cancelled() {
+                tokio::select! {
+                    _ = pn => {}
+                    _ = token.cancelled() => {}
+                }
+                if token.is_cancelled() {
+                    return;
+                }
+                continue;
             }
             // --- claim next job -------------------------------------
             let job = loop {
@@ -530,7 +644,7 @@ impl<F: Fetcher> Pipeline<F> {
             let elapsed_ms = started.elapsed().as_millis() as u64;
 
             // --- digest + offload ------------------------------------
-            let (status, http_status, bytes, digest) = match outcome {
+            let (status, http_status, bytes, digest, error) = match outcome {
                 FetchOutcome::Ok {
                     http_status,
                     bytes,
@@ -559,22 +673,25 @@ impl<F: Fetcher> Pipeline<F> {
                             );
                         }
                     }
-                    (JobStatus::Ok, Some(http_status), Some(bytes), digest)
+                    (JobStatus::Ok, Some(http_status), Some(bytes), digest, None)
                 }
                 FetchOutcome::Http { http_status, bytes } => (
                     JobStatus::Http,
                     Some(http_status),
                     Some(bytes),
                     format!("HTTP {http_status} (body discarded)"),
+                    Some(TaskError::new(format!("HTTP {http_status}"))),
                 ),
                 FetchOutcome::Error { message } => (
                     JobStatus::Error,
                     None,
                     None,
                     format!("fetch error: {message}"),
+                    Some(TaskError::new(message)),
                 ),
             };
 
+            let is_error = error.is_some();
             let result = JobResult {
                 job_id: job.id,
                 url: job.url.clone(),
@@ -583,6 +700,8 @@ impl<F: Fetcher> Pipeline<F> {
                 bytes,
                 elapsed_ms,
                 digest,
+                depth: job.depth,
+                error,
             };
 
             // --- publish to the ring (backpressure point) -------------
@@ -595,6 +714,27 @@ impl<F: Fetcher> Pipeline<F> {
             if sent {
                 self.counters.completed.fetch_add(1, Ordering::SeqCst);
                 self.counters.buffered.fetch_add(1, Ordering::SeqCst);
+                // --- §6 error policy (after publish, so the item drains) --
+                if is_error {
+                    self.counters.errors.fetch_add(1, Ordering::SeqCst);
+                    let policy = *self.policy.lock().await;
+                    match policy {
+                        ErrorPolicy::FailFast => {
+                            // Stop the generation; the ring keeps the error
+                            // (and anything completed) so it drains.
+                            self.fail_fast().await;
+                        }
+                        ErrorPolicy::Tripwire => {
+                            let n = self.counters.errors.load(Ordering::SeqCst);
+                            let threshold = self.tripwire_errors.load(Ordering::SeqCst);
+                            if threshold > 0 && n >= threshold {
+                                self.paused.store(true, Ordering::SeqCst);
+                                crate::logln!("tripwire: {n} errors ≥ {threshold} — paused");
+                            }
+                        }
+                        ErrorPolicy::Continue => {}
+                    }
+                }
             }
             // _run_guard drops here (or on panic/cancel unwind) → running--
         }
@@ -609,6 +749,231 @@ impl<F: Fetcher> Pipeline<F> {
                 crate::logln!("summarizer failed job={} — plain digest", job.id);
                 None
             }
+        }
+    }
+
+    // ---- §6 dynamic task tree ----------------------------------------
+
+    /// Set the crawl configuration: budget (model-decided depth + total
+    /// children) and error policy (with the tripwire threshold). Call
+    /// before `enqueue` / `spawn_crawl`.
+    pub async fn configure_crawl(
+        &self,
+        budget: CrawlBudget,
+        policy: ErrorPolicy,
+        tripwire_errors: usize,
+        dedupe: bool,
+    ) {
+        *self.budget.lock().await = budget;
+        *self.policy.lock().await = policy;
+        self.tripwire_errors.store(tripwire_errors, Ordering::SeqCst);
+        self.dedupe.store(dedupe, Ordering::SeqCst);
+    }
+
+    /// Pause the generation **in place** (§6.7): workers stop claiming at
+    /// their next job boundary (in-flight fetches finish and publish), the
+    /// crawl drain suspends its generator, and the backlog holds. Suspend,
+    /// not cancel — `resume` picks up exactly where things stopped.
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+    }
+
+    /// Resume a paused generation: wake the drain and any workers parked on
+    /// the pause notify.
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+        self.pause_notify.notify_waiters();
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    /// Fail-fast stop: cancel the generation token, drop the backlog, and
+    /// wake workers — but keep the ring, so the error (and anything already
+    /// completed) drains to the reader. Cancel, minus the ring flush.
+    async fn fail_fast(&self) {
+        let old = {
+            let mut c = self.cancel.lock().await;
+            let o = c.clone();
+            *c = CancellationToken::new();
+            o
+        };
+        old.cancel();
+        let dropped = {
+            let mut b = self.backlog.lock().await;
+            let n = b.len();
+            b.clear();
+            n
+        };
+        self.counters.queued.fetch_sub(dropped, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    /// Spawn a generator-driven crawl (spec §6.3 / §6.5.4 — the runner-driven
+    /// expansion; the orchestrator-driven primary is just `enqueue`). A drain
+    /// task pulls children from the generator, dedupes against the seen-set,
+    /// respects the budget, and pushes jobs into the backlog, waking workers.
+    /// The generator's suspension state is preserved, so a `pause` suspends
+    /// it in place.
+    pub async fn spawn_crawl<G: Generator + 'static>(
+        self: &Arc<Self>,
+        generator: G,
+        budget: CrawlBudget,
+        policy: ErrorPolicy,
+        tripwire_errors: usize,
+    ) -> tokio::task::JoinHandle<()> {
+        self.configure_crawl(budget, policy, tripwire_errors, true)
+            .await;
+        // Fresh crawl accounting for this generation.
+        self.seen.lock().await.clear();
+        self.crawl_spent.store(0, Ordering::SeqCst);
+        // The drain pushes jobs into the backlog; make sure a pool exists to
+        // claim them (spawn_crawl may be the generation's first entry point).
+        let live = self.counters.live_workers.load(Ordering::SeqCst);
+        let want = self.desired_workers.load(Ordering::SeqCst).max(1);
+        if live < want {
+            let token = self.cancel.lock().await.clone();
+            for _ in live..want {
+                let me = Arc::clone(self);
+                let token = token.clone();
+                tokio::spawn(async move { me.worker_loop(token).await });
+            }
+        }
+        let token = self.cancel.lock().await.clone();
+        let me = Arc::clone(self);
+        tokio::spawn(async move { me.crawl_drain(generator, token).await })
+    }
+
+    /// The crawl drain: pull → dedupe → budget → enqueue, until the generator
+    /// is exhausted, the budget is spent, or the generation is cancelled.
+    async fn crawl_drain<G: Generator>(
+        self: Arc<Self>,
+        mut generator: G,
+        token: CancellationToken,
+    ) {
+        loop {
+            if token.is_cancelled() {
+                break;
+            }
+            // Suspend in place while paused (§6.7). Enable before the check so
+            // a resume landing mid-check still wakes the drain.
+            while !token.is_cancelled() {
+                let pn = self.pause_notify.notified();
+                tokio::pin!(pn);
+                pn.as_mut().enable();
+                if !self.paused.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::select! {
+                    _ = pn => {}
+                    _ = token.cancelled() => {}
+                }
+            }
+            if token.is_cancelled() {
+                break;
+            }
+            let Some(child) = generator.next() else {
+                break; // generator exhausted
+            };
+            // Seen-set dedupe (DOI + URL).
+            {
+                let mut seen = self.seen.lock().await;
+                if !seen.insert_if_new(&child) {
+                    continue;
+                }
+            }
+            // Budget (model-decided depth + total children).
+            let spent = self.crawl_spent.load(Ordering::SeqCst);
+            {
+                let budget = self.budget.lock().await;
+                if !budget.allows(&child, spent) {
+                    break;
+                }
+            }
+            let id = self.counters.next_id.fetch_add(1, Ordering::SeqCst);
+            let job = Job {
+                id,
+                url: child.url,
+                enqueued_at: Instant::now(),
+                depth: child.depth,
+                parent_id: child.parent_id,
+                doi: child.doi,
+            };
+            {
+                let mut b = self.backlog.lock().await;
+                b.push_back(job);
+            }
+            self.counters.queued.fetch_add(1, Ordering::SeqCst);
+            self.crawl_spent.fetch_add(1, Ordering::SeqCst);
+            // Wake idle workers (they may be parked on an empty backlog).
+            self.notify.notify_waiters();
+        }
+    }
+
+    /// Condition-based wake (§6.7 monitoring): wait until `cond` holds (or
+    /// `wait_ms` elapses), collecting completed items as they land, then
+    /// report. The orchestrator says *what* to wait for instead of polling in
+    /// a loop.
+    pub async fn poll_until(
+        &self,
+        cond: PollCondition,
+        max_items: usize,
+        wait_ms: u64,
+    ) -> PollReport {
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        let mut collected: Vec<JobResult> = Vec::new();
+        loop {
+            if self.condition_holds(&cond, &collected) {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let mut rx = self.ring_rx.lock().await;
+            match tokio::time::timeout(left, rx.recv()).await {
+                Ok(Some(item)) => {
+                    self.counters.buffered.fetch_sub(1, Ordering::SeqCst);
+                    collected.push(item);
+                    while collected.len() < max_items {
+                        match rx.try_recv() {
+                            Ok(item) => {
+                                self.counters.buffered.fetch_sub(1, Ordering::SeqCst);
+                                collected.push(item);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                Ok(None) => break, // ring closed
+                Err(_) => {} // slice elapsed; loop re-checks cond + deadline
+            }
+        }
+        let drained = collected.len();
+        let (queued, running, buffered, completed) = self.snapshot_counters();
+        PollReport {
+            items: collected,
+            drained,
+            remaining_in_flight: queued + running,
+            buffered_in_ring: buffered,
+            queued_in_backlog: queued,
+            running,
+            completed_total: completed,
+        }
+    }
+
+    fn condition_holds(&self, cond: &PollCondition, collected: &[JobResult]) -> bool {
+        match cond {
+            PollCondition::ErrorsAtLeast(n) => {
+                self.counters.errors.load(Ordering::SeqCst) >= *n
+            }
+            PollCondition::Drained => {
+                let (q, r, b, _) = self.snapshot_counters();
+                q + r == 0 && b == 0
+            }
+            PollCondition::AnyItem => !collected.is_empty(),
         }
     }
 }
