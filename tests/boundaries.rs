@@ -133,6 +133,7 @@ async fn body_cap_both_sides() {
         timeout: Duration::from_secs(10),
         user_agent: "mpsc-mcp-test".into(),
         max_body_bytes: 100,
+        pool_max_idle_per_host: 4,
     });
     // Exactly cap.
     let p = make_pipe(fetcher, 1, 8, None, None);
@@ -165,6 +166,7 @@ async fn empty_body_through_http() {
         timeout: Duration::from_secs(10),
         user_agent: "mpsc-mcp-test".into(),
         max_body_bytes: 1024 * 1024,
+        pool_max_idle_per_host: 4,
     });
     let p = make_pipe(fetcher, 1, 8, None, None);
     p.enqueue(vec![mock.url("/empty")], None).await;

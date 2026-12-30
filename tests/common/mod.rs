@@ -361,6 +361,9 @@ pub fn make_pipe<F: mpsc_mcp::pipeline::Fetcher + 'static>(
             workers,
             ring_cap,
             preview_chars: 200,
+            // First id minted; main.rs computes max+1 on restart, tests
+            // start fresh (historical first-id-0 semantics).
+            job_id_seed: 0,
         },
         f,
         store,
@@ -398,6 +401,10 @@ pub struct McpDriver {
     reader: BufReader<tokio::process::ChildStdout>,
     next_id: i64,
     log: Arc<Mutex<Vec<String>>>,
+    /// Id-less push frames (notifications/message) that `read_response`
+    /// skipped while waiting for a response — the logLevel-gated
+    /// true-push path (§4.6).
+    notifs: Arc<Mutex<Vec<Value>>>,
 }
 
 impl McpDriver {
@@ -432,6 +439,7 @@ impl McpDriver {
             reader: BufReader::new(stdout),
             next_id: 1,
             log,
+            notifs: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -439,19 +447,68 @@ impl McpDriver {
         self.log.lock().unwrap().clone()
     }
 
-    /// Write one raw frame, read one response line, parse it.
-    pub async fn raw(&mut self, frame: &str) -> Value {
+    /// The id the next request will carry — for a `notifications/cancelled`
+    /// that names an in-flight request (§4.5 test shape).
+    pub fn peek_id(&self) -> i64 {
+        self.next_id
+    }
+
+    /// Take the recorded id-less push frames since the last drain.
+    pub fn drain_notifications(&mut self) -> Vec<Value> {
+        let mut g = self.notifs.lock().unwrap();
+        std::mem::take(&mut *g)
+    }
+
+    /// Write one frame; no read.
+    pub async fn send_raw(&mut self, frame: &str) {
         self.stdin.write_all(frame.as_bytes()).await.unwrap();
         self.stdin.write_all(b"\n").await.unwrap();
         self.stdin.flush().await.unwrap();
-        let mut line = String::new();
-        let n = tokio::time::timeout(Duration::from_secs(45), self.reader.read_line(&mut line))
-            .await
-            .expect("read timeout")
-            .expect("read error");
-        assert!(n > 1, "empty response line");
-        serde_json::from_str(line.trim())
-            .unwrap_or_else(|e| panic!("bad response JSON ({e}): {line}"))
+    }
+
+    /// Send a request carrying the next id; returns the id (no read).
+    /// Pair with `send_raw` (e.g. a cancel notification) + `read_response`
+    /// to interleave frames while a request is in flight.
+    pub async fn send_request(&mut self, method: &str, params: Value) -> i64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        self.send_raw(&serde_json::to_string(&req).unwrap()).await;
+        id
+    }
+
+    /// Write one raw frame, then read frames until one carries an `id` —
+    /// skipping the id-less true-push `notifications/message` frames the
+    /// notifier interleaves on stdout (recording them in `notifs`) — and
+    /// parse + return that frame.
+    pub async fn raw(&mut self, frame: &str) -> Value {
+        self.send_raw(frame).await;
+        self.read_response().await
+    }
+
+    /// Read frames until one carries an `id` (parse-error responses carry
+    /// `"id": null`, which counts); id-less frames with a `method` are
+    /// recorded as push notifications.
+    pub async fn read_response(&mut self) -> Value {
+        loop {
+            let mut line = String::new();
+            let n = tokio::time::timeout(Duration::from_secs(45), self.reader.read_line(&mut line))
+                .await
+                .expect("read timeout")
+                .expect("read error");
+            assert!(n > 1, "empty response line");
+            let v: Value = serde_json::from_str(line.trim())
+                .unwrap_or_else(|e| panic!("bad response JSON ({e}): {line}"));
+            // A response carries `id` (possibly null on a parse error); a
+            // true-push notification carries `method` and no `id`. Skip the
+            // latter (recording it) until this frame's response arrives.
+            if v.get("id").is_some() {
+                return v;
+            }
+            if v.get("method").is_some() {
+                self.notifs.lock().unwrap().push(v);
+            }
+        }
     }
 
     /// Request with a fresh id; asserts the id echo. Returns the full

@@ -13,7 +13,7 @@ forward pass, one slow server stalls all N. This server moves queue management
 out of the turn loop entirely:
 
 ```text
-[backlog VecDeque] ──pop──> K worker tasks (bounded pool, e.g. 10)
+[backlog VecDeque] ──pop──> K worker tasks (bounded pool, default 16)
                                 │  fetch → digest → SQLite offload
                                 ▼
                    MPSC bounded ring (tokio mpsc, cap 32)
@@ -29,11 +29,16 @@ the moment an early result answers the question.
 
 ## Tools
 
+Eight tools — the four core plus the §6 dynamic-task-tree surface:
+
 | Tool | Contract |
 |---|---|
-| `enqueue_downloads(urls, task_prompt?)` | Queue + (re)spawn pool; returns `{queued, status:"running"}` immediately. |
-| `poll_completed(max_items?=10, wait_ms?=500)` | Waits up to `wait_ms` for the first item, drains up to `max_items` in arrival order; returns items + queue state. |
+| `enqueue_downloads(urls, task_prompt?, workers?, on_error?, max_depth?, max_children?, tripwire_errors?, dedupe?)` | Queue + (re)spawn pool; returns `{queued, status:"running"}` immediately. The crawl params arm the §6 tree: error policy, budget, and the per-crawl seen-set. |
+| `enqueue_tree(items[], on_error?, max_depth?, max_children?, tripwire_errors?)` | Runner-driven crawl: hand it a wave of `{url, doi?, depth?}` children; a background drain pulls each, dedupes (DOI + URL), respects the budget, enqueues survivors. Returns `{status:"crawling", items}`. |
+| `poll_completed(max_items?=10, wait_ms?=500)` | Waits up to `wait_ms` for the first item, drains up to `max_items` in arrival order; returns items + queue state + heartbeats. |
+| `poll_until(when?, errors_at_least?, max_items?, wait_ms?)` | Condition-based wake (`any_item` / `errors` / `drained`) instead of polling in a loop while you wait. |
 | `cancel_queue(reason?)` | Early exit: cancel generation, drop backlog, flush ring; next enqueue respawns. |
+| `pause_queue(reason?)` / `resume_queue()` | Suspend / resume the generation **in place** — workers park at job boundaries, the crawl drain suspends, the backlog holds. |
 | `get_payload(job_id, max_chars?)` | Full offloaded text from SQLite (digests in poll are truncated). |
 
 Full payloads live in SQLite (`payloads.db`, WAL); the ring carries 100–200
@@ -44,7 +49,7 @@ token digests only, so poll responses never bloat the context window.
 ```powershell
 cargo build --release          # target\release\mpsc-mcp.exe
 python tools\fixture_server.py 18099   # optional fixture for tests/bench
-cargo test                     # 7 unit + 1 stdio end-to-end
+cargo test                     # 76 tests (in-process + a stdio end-to-end smoke)
 cargo run --example bench      # baseline benchmark (see BENCH.md)
 ```
 
@@ -92,21 +97,25 @@ shape the built-in strata-memory/visual-browser servers use.)
 ## Layout
 
 ```text
-src/main.rs        stdio JSON-RPC loop, env config, tool dispatch, stderr logging
-src/pipeline.rs    RingBufferPipeline: backlog, pool, ring, cancel generations + unit tests
+src/lib.rs         module decls + the logln! macro (lib/bin split so tests link in-process)
+src/main.rs        stdio JSON-RPC loop, env config, tool dispatch (8 tools), stderr logging
+src/pipeline.rs    Pipeline: backlog, pool, ring, cancel generations, §6 crawl drain + unit tests
 src/fetch.rs       HttpFetcher (reqwest/rustls), HTML→text, digest, Summarizer
 src/store.rs       SQLite offload (rusqlite, WAL)
-tests/stdio_smoke.rs   end-to-end: spawned binary over stdio vs fixture HTTP server
+src/tree.rs        §6 task tree: Generator, SeenSet (DOI+URL dedupe), CrawlBudget, ErrorPolicy
+tests/             76 tests: stdio_smoke, task_tree, spec_conformance, anomaly, boundaries, http_fetch
 examples/bench.rs      baseline benchmark driver
-tools/fixture_server.py  fixture HTTP server (delays, /target, /big, /404)
+tools/             fixture_server.py, worker_sweep.py, mutation_test.py
 ```
 
 ## Known deviations from spec 01
 
 - `Fetcher` returns a boxed future (AFIT futures carry no `Send` guarantee
   across `tokio::spawn`).
-- `get_payload` is a fourth tool (spec names three; offloaded text needs a
-  retrieval path or Constraint 2's offload is a write-only archive).
+- `get_payload` is beyond the spec's three named tools (offloaded text needs a
+  retrieval path or Constraint 2's offload is a write-only archive); the §6
+  tree surface (`enqueue_tree`, `poll_until`, `pause_queue`, `resume_queue`)
+  extends the set to eight.
 - `cancel_queue` also drops the backlog and swaps in a fresh cancellation
   generation (spec: cancel + flush ring); a later enqueue respawns the pool.
 - `RunningGuard` (RAII) keeps the `running` counter honest when a fetch

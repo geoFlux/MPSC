@@ -18,6 +18,10 @@ pub struct HttpConfig {
     pub timeout: Duration,
     pub user_agent: String,
     pub max_body_bytes: u64,
+    /// Idle connections kept per host (steal #4) — sized to the worker pool
+    /// so every worker can reuse a warm connection, and never more held than
+    /// the pool can use.
+    pub pool_max_idle_per_host: usize,
 }
 
 pub struct HttpFetcher {
@@ -32,6 +36,7 @@ impl HttpFetcher {
             .timeout(cfg.timeout)
             .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::default())
+            .pool_max_idle_per_host(cfg.pool_max_idle_per_host)
             .build()
             .expect("reqwest client");
         Self { client, cfg }

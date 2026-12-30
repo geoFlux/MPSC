@@ -15,6 +15,7 @@ fn fetcher(max_body_bytes: u64) -> HttpFetcher {
         timeout: Duration::from_secs(10),
         user_agent: "mpsc-mcp-test".into(),
         max_body_bytes,
+        pool_max_idle_per_host: 4,
     })
 }
 

@@ -101,7 +101,9 @@ struct Driver {
 }
 
 impl Driver {
-    /// Send one request frame, read the response frame, assert the id echo.
+    /// Send one request frame, read frames until one carries an `id` —
+    /// skipping the id-less true-push `notifications/message` frames the
+    /// notifier interleaves on stdout — assert the id echo, return the frame.
     async fn call(&mut self, method: &str, params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
@@ -111,21 +113,28 @@ impl Driver {
         self.stdin.write_all(b"\n").await.unwrap();
         self.stdin.flush().await.unwrap();
 
-        let mut line = String::new();
-        let n = tokio::time::timeout(Duration::from_secs(45), self.reader.read_line(&mut line))
-            .await
-            .expect("read timeout")
-            .expect("read error");
-        assert!(n > 1, "empty response line");
-        let resp: Value = serde_json::from_str(line.trim())
-            .unwrap_or_else(|e| panic!("bad response JSON ({e}): {line}"));
-        assert_eq!(
-            resp.get("id").and_then(|v| v.as_i64()),
-            Some(id),
-            "id echo mismatch for {method}: {resp}"
-        );
-        assert!(resp.get("error").is_none(), "jsonrpc error for {method}: {resp}");
-        resp
+        loop {
+            let mut line = String::new();
+            let n = tokio::time::timeout(Duration::from_secs(45), self.reader.read_line(&mut line))
+                .await
+                .expect("read timeout")
+                .expect("read error");
+            assert!(n > 1, "empty response line");
+            let resp: Value = serde_json::from_str(line.trim())
+                .unwrap_or_else(|e| panic!("bad response JSON ({e}): {line}"));
+            // A true-push notification carries `method` and no `id`; skip it
+            // until this frame's response (which carries `id`) arrives.
+            if resp.get("id").is_none() {
+                continue;
+            }
+            assert_eq!(
+                resp.get("id").and_then(|v| v.as_i64()),
+                Some(id),
+                "id echo mismatch for {method}: {resp}"
+            );
+            assert!(resp.get("error").is_none(), "jsonrpc error for {method}: {resp}");
+            return resp;
+        }
     }
 
     /// tools/call → parsed JSON from the text content.
@@ -181,7 +190,7 @@ async fn stdio_end_to_end() {
     // notifications need no answer
     d.call_noreply("notifications/initialized", json!({})).await;
 
-    // 2. tools/list — seven tools (four original + the §6 trio).
+    // 2. tools/list — eight tools (four original + the §6 trio + enqueue_tree).
     let list = d.call("tools/list", json!({})).await;
     let names: Vec<&str> = list["result"]["tools"]
         .as_array()
@@ -193,6 +202,7 @@ async fn stdio_end_to_end() {
         names,
         vec![
             "enqueue_downloads",
+            "enqueue_tree",
             "poll_completed",
             "cancel_queue",
             "get_payload",
@@ -304,6 +314,44 @@ async fn stdio_end_to_end() {
     d.tool("enqueue_downloads", json!({ "urls": [format!("{base}/slow/120")] })).await;
     let poll4 = d.tool("poll_completed", json!({ "max_items": 10, "wait_ms": 2000 })).await;
     assert_eq!(poll4["drained"], 1, "respawned pool: {poll4}");
+
+    // 8b. enqueue_tree — the runner-driven crawl path over stdio. A wave of
+    //     three children where the 2nd repeats the 1st's DOI and the 3rd
+    //     repeats the 1st's URL: the drain's seen-set must skip both dups and
+    //     enqueue only the unique child. Proves the tool dispatch, the items
+    //     parse, spawn_crawl, and DOI+URL dedup end-to-end over the wire.
+    let tree = d
+        .tool(
+            "enqueue_tree",
+            json!({
+                "items": [
+                    { "url": format!("{base}/plain"), "doi": "10.1/aaa" },
+                    { "url": format!("{base}/plain2"), "doi": "10.1/aaa" },
+                    { "url": format!("{base}/plain") },
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(tree["status"], "crawling", "{tree}");
+    assert_eq!(tree["items"], 3, "{tree}");
+    assert_eq!(tree["dedupe"], true, "{tree}");
+    let mut tree_items: Vec<Value> = Vec::new();
+    let deadline3 = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tree_items.len() < 1 && tokio::time::Instant::now() < deadline3 {
+        let poll = d
+            .tool("poll_completed", json!({ "max_items": 10, "wait_ms": 1000 }))
+            .await;
+        tree_items.extend(poll["items"].as_array().unwrap().clone());
+    }
+    assert_eq!(
+        tree_items.len(),
+        1,
+        "enqueue_tree seen-set dedup: only the unique child enqueues, got {tree_items:?}"
+    );
+    assert!(
+        tree_items[0]["url"].as_str().unwrap().ends_with("/plain"),
+        "the enqueued child should be the unique /plain: {tree_items:?}"
+    );
 
     // 9. EOF → clean shutdown.
     drop(d.stdin);

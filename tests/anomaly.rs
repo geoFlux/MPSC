@@ -92,6 +92,7 @@ async fn http_fetch_fault_loop_fail_once() {
             timeout: Duration::from_secs(10),
             user_agent: "mpsc-mcp-test".into(),
             max_body_bytes: 1024 * 1024,
+            pool_max_idle_per_host: 4,
         });
         let p = make_pipe(fetcher, 1, 8, None, None);
         mock.set_fail_at(n);

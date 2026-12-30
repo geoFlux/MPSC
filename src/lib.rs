@@ -6,17 +6,17 @@
 //! `Store`, and the fetcher stack directly instead of shelling out to the
 //! binary for everything. `main.rs` is the stdio transport only.
 
+/// Pipeline diagnostics, routed through `tracing` (steal #1). The binary
+/// installs a stderr subscriber with an env filter (`RUST_LOG`), so logs keep
+/// the stdout/protocol split and gain level + target + timestamp. In-process
+/// tests install no subscriber, so `logln!` is a silent no-op there.
 #[macro_export]
 macro_rules! logln {
-    ($($arg:tt)*) => {{
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let ms = SystemTime::now().duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis()).unwrap_or(0);
-        eprintln!("[{ms}] {}", format_args!($($arg)*));
-    }};
+    ($($arg:tt)*) => { ::tracing::info!($($arg)*) };
 }
 
 pub mod fetch;
 pub mod pipeline;
 pub mod store;
+pub mod tasks;
 pub mod tree;

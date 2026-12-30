@@ -13,7 +13,14 @@ This server exists so the chat model never blocks on I/O. The loop, in order:
    between turns. Each item is `{job_id, url, status, http_status, bytes,
    elapsed_ms, digest}`. A poll waits only for the *first* item and then
    takes whatever else is already buffered — expect several small batches on
-   trickle arrival; that is normal, not a bug.
+   trickle arrival; that is normal, not a bug. The response also carries
+   **`heartbeats`** — the push-model observability channel (taskrunner's
+   `tasks$` analogue): one `{seq, job_id, url, event, text}` per task
+   lifecycle event since the last poll. `text` is a ready-to-print
+   `task#N started <url>` line, so each task announces itself the moment it
+   claims — the pipeline *feels* faster. They're buffered separately from the
+   result ring, so they never eat `max_items` slots (perceived responsiveness,
+   `bridge-research/throughput-vs-responsiveness.md` §8).
 3. **Read digests, not payloads.** Digests are ≤1200 chars. Call
    `get_payload(job_id)` only when a digest is not enough — full text lives
    in SQLite and every poll/get response costs context tokens.
@@ -34,6 +41,12 @@ Operational notes:
 
 - stdout is JSON-RPC framing; **all logs go to stderr** (Strata child
   process hygiene).
+- **True-push notifier.** Heartbeats are mirrored onto a channel and emitted as
+  `notifications/message` frames on stdout (the push path, `set_notify_tx`).
+  Strata's current MCP client (`dsh-mcp-client`) wires only `tools/list_changed`
+  and drops every other notification, so the **poll-field (`heartbeats`) is the
+  delivery that works today**; the frames are forward-compatible — they flow the
+  moment a client surfaces them. `throughput-vs-responsiveness.md` §8.
 - Worker-level summarization activates only when `BP_SUMMARIZER_URL` is set
   (e.g. a llama.cpp server slot); otherwise digests are plain previews.
 - `task_prompt` steers summarization per enqueue — state what the reader
@@ -41,11 +54,13 @@ Operational notes:
 - Failure modes worth knowing: a fetch error still publishes (`status:
   "error"`), a non-2xx publishes (`status: "http"`, body discarded). Neither
   stalls the queue.
-- **Tests:** `cargo test` — 72 tests, in-process harness
-  (`tests/common/mod.rs`). `TESTS.md` maps each SQLite testing lesson to its
-  test, documents the two real bugs the leak test found on first run
-  (late-worker token binding; Notify waker-None missed wake), and records
-  mutation results (`tools/mutation_test.py`).
+- **Tests:** `cargo test` — 76 tests, in-process harness
+  (`tests/common/mod.rs`), plus an end-to-end stdio smoke driving the real
+  binary (handshake, the 8-tool list, out-of-order drain, SQLite offload,
+  cancel/respawn, `enqueue_tree` DOI/URL dedup). `TESTS.md` maps each SQLite
+  testing lesson to its test, documents the two real bugs the leak test found
+  on first run (late-worker token binding; Notify waker-None missed wake), and
+  records mutation results (`tools/mutation_test.py`).
 - **Pool size:** default 16 (`BP_WORKERS`); per-enqueue `workers` overrides
   for the generation that enqueue spawns. Chosen by sweep
   (`tools/worker_sweep.py`): 10→16 is +77% throughput with p95 27–34 ms;
@@ -82,9 +97,19 @@ Monitoring and suspension:
   (workers park at job boundaries, a running crawl suspends its generator, the
   backlog holds) and resume exactly where it stopped. Suspend, not cancel.
 
+Two expansion paths, one machinery. The **orchestrator-driven** path (above) is
+`enqueue_downloads` with the crawl params: *you* read the digests, extract the
+citations, and enqueue the next wave — a model round-trip per wave. The
+**runner-driven** path is `enqueue_tree(items[], on_error?, max_depth?,
+max_children?, tripwire_errors?)`: hand it a wave of `{url, doi?, depth?}`
+children and a background drain pulls each one, dedupes against the seen-set,
+respects the budget, and pushes survivors into the backlog with no model
+round-trip. Use it for a declared/headless crawl you want the runner to drive.
+
 Under the hood a generator is a manual state machine (`impl Iterator` —
 pull-based, suspension state preserved between yields) drained by a background
 task (`spawn_crawl`) that dedupes against the seen-set, respects the budget,
-and pushes children into the backlog. That is the runner-driven fallback for
-declared/headless crawls; the orchestrator-driven path above is just
-`enqueue_downloads`. 12 tests in `tests/task_tree.rs`.
+and pushes children into the backlog; `enqueue_tree` is the tool surface over
+that drain, and `spawn_crawl` always forces `dedupe` on. 12 tests in
+`tests/task_tree.rs` + an end-to-end DOI/URL dedup proof over stdio in
+`tests/stdio_smoke.rs`.

@@ -7,7 +7,10 @@
 //! poll/cancel report fields, the exhaustion invariant, get_payload
 //! retrieval (the spec-01 gap both builds answered differently), the store
 //! status mapping, and the stdio protocol surface (version echo/fallback,
-//! −32700, −32601, notifications, tool errors, stdout hygiene).
+//! −32700, −32601, notifications, tool errors, stdout hygiene) — plus the
+//! dual-era wire: `server/discover`, the −32022 version gate, the
+//! `resultType` sweep, request-scope cancel, and the SEP-2577 logLevel
+//! gate.
 
 mod common;
 
@@ -17,7 +20,7 @@ use std::time::Duration;
 use common::{drain_all, make_pipe, temp_store, wait_until, FaultyFetcher, McpDriver, MockHttp};
 use mpsc_mcp::pipeline::JobStatus;
 use mpsc_mcp::store::StoredPayload;
-use serde_json::json;
+use serde_json::{json, Value};
 
 fn urls(n: usize, prefix: &str) -> Vec<String> {
     (0..n).map(|i| format!("{prefix}{i}")).collect()
@@ -127,7 +130,7 @@ async fn exhaustion_invariant() {
 async fn get_payload_roundtrip() {
     let store = temp_store("payload-roundtrip");
     store
-        .put(&StoredPayload {
+        .put(StoredPayload {
             job_id: 7,
             url: "http://x/a".into(),
             status: "ok",
@@ -137,11 +140,13 @@ async fn get_payload_roundtrip() {
             elapsed_ms: 45,
             task_prompt: Some("find x".into()),
             text: "FULL-TEXT body".into(),
+            queue_id: Some("gen-q".into()),
         })
         .await
         .unwrap();
     let got = store.get(7).await.unwrap().expect("stored");
     assert_eq!(got.url, "http://x/a");
+    assert_eq!(got.queue_id.as_deref(), Some("gen-q"), "queue_id round-trips");
     assert_eq!(got.status, "ok");
     assert_eq!(got.http_status, Some(200));
     assert_eq!(got.bytes, 42);
@@ -158,7 +163,7 @@ async fn store_status_mapping() {
     let store = temp_store("status-map");
     for (i, st) in ["ok", "http", "error"].iter().enumerate() {
         store
-            .put(&StoredPayload {
+            .put(StoredPayload {
                 job_id: i as i64,
                 url: "u".into(),
                 status: st,
@@ -168,6 +173,7 @@ async fn store_status_mapping() {
                 elapsed_ms: 0,
                 task_prompt: None,
                 text: "t".into(),
+                queue_id: None,
             })
             .await
             .unwrap();
@@ -177,7 +183,7 @@ async fn store_status_mapping() {
         assert_eq!(got.status, *st, "status {st} round-trips");
     }
     store
-        .put(&StoredPayload {
+        .put(StoredPayload {
             job_id: 0,
             url: "u2".into(),
             status: "http",
@@ -187,6 +193,7 @@ async fn store_status_mapping() {
             elapsed_ms: 0,
             task_prompt: None,
             text: "replaced".into(),
+            queue_id: None,
         })
         .await
         .unwrap();
@@ -212,11 +219,17 @@ async fn protocol_malformed_and_unknown() {
     assert_eq!(resp["error"]["code"], -32601, "method not found: {resp}");
 
     let resp = d.call("ping", json!({})).await;
-    assert_eq!(resp["result"], json!({}), "ping → empty object");
+    assert_eq!(
+        resp["result"]["resultType"], "complete",
+        "ping → resultType envelope: {resp}"
+    );
 
     d.notify("notifications/initialized", json!({})).await;
     let resp = d.call("ping", json!({})).await;
-    assert_eq!(resp["result"], json!({}), "notification answered nothing");
+    assert_eq!(
+        resp["result"]["resultType"], "complete",
+        "notification answered nothing"
+    );
 
     d.shutdown().await;
     cleanup_db(&db);
@@ -279,7 +292,7 @@ async fn tool_error_contract() {
         .tool_full("get_payload", json!({ "job_id": 999_999 }))
         .await;
     assert!(is_err, "unknown job_id → isError");
-    assert!(text.contains("no payload stored"), "{text}");
+    assert!(text.contains("no payload"), "{text}");
 
     let (is_err, text) = d.tool_full("bogus_tool", json!({})).await;
     assert!(is_err, "unknown tool → isError");
@@ -412,6 +425,252 @@ async fn stdout_hygiene() {
     assert!(
         body_text.contains('\n'),
         "tool text is pretty-printed (escaped newlines in the string): {body_text:?}"
+    );
+
+    d.shutdown().await;
+    cleanup_db(&db);
+}
+
+// --------------------------------------------------- dual-era wire (2026)
+
+/// `server/discover`: the 2026-leg cold-start probe — supported versions
+/// (modern head first), capabilities (tools + the tasks extension),
+/// serverInfo, and the DiscoverResult cache fields.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_discover_shape() {
+    let db = spec_db("discover");
+    let mut d = McpDriver::spawn(&db, &[]).await;
+
+    let resp = d.call("server/discover", json!({})).await;
+    let r = &resp["result"];
+    assert_eq!(r["resultType"], "complete", "{resp}");
+    let versions = r["supportedVersions"].as_array().unwrap().clone();
+    assert_eq!(versions[0], "2026-07-28", "modern head: {versions:?}");
+    assert!(versions.contains(&json!("2024-11-05")), "wire floor: {versions:?}");
+    assert_eq!(r["ttlMs"], 0);
+    assert_eq!(r["cacheScope"], "private");
+    assert_eq!(r["serverInfo"]["name"], "mpsc-backpressure");
+    assert!(r["capabilities"]["tools"].is_object());
+    assert!(
+        r["capabilities"]["extensions"]["io.modelcontextprotocol/tasks"].is_object(),
+        "tasks advertised via extensions: {r}"
+    );
+
+    d.shutdown().await;
+    cleanup_db(&db);
+}
+
+/// −32022: a request-scope `_meta…/protocolVersion` the server does not
+/// support → `Unsupported protocol version` with `data.{supported,
+/// requested}`. A supported version passes the gate; an unknown top-level
+/// `protocolVersion` on initialize still negotiates down (no error).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsupported_meta_version() {
+    let db = spec_db("meta-version");
+    let mut d = McpDriver::spawn(&db, &[]).await;
+
+    let resp = d
+        .call(
+            "ping",
+            json!({
+                "_meta": { "io.modelcontextprotocol/protocolVersion": "1999-01-01" }
+            }),
+        )
+        .await;
+    assert_eq!(resp["error"]["code"], -32022, "{resp}");
+    assert_eq!(resp["error"]["message"], "Unsupported protocol version");
+    let supported = resp["error"]["data"]["supported"].as_array().unwrap().clone();
+    assert!(supported.contains(&json!("2026-07-28")), "{supported:?}");
+    assert_eq!(resp["error"]["data"]["requested"], "1999-01-01");
+
+    // A supported version passes the gate.
+    let resp = d
+        .call(
+            "ping",
+            json!({
+                "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" }
+            }),
+        )
+        .await;
+    assert_eq!(resp["result"]["resultType"], "complete", "{resp}");
+
+    // initialize negotiates rather than erroring: unknown top-level
+    // protocolVersion → the wire floor.
+    let init = d
+        .call(
+            "initialize",
+            json!({
+                "protocolVersion": "1999-01-01",
+                "capabilities": {},
+                "clientInfo": { "name": "t", "version": "0" }
+            }),
+        )
+        .await;
+    assert_eq!(init["result"]["protocolVersion"], "2024-11-05", "fallback");
+
+    d.shutdown().await;
+    cleanup_db(&db);
+}
+
+/// resultType sweep: initialize, tools/list, and ping all carry the 2026
+/// envelope discriminator; tools/list also carries ttlMs/cacheScope on
+/// both legs; 2026-07-28 echoes through initialize.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn result_type_sweep() {
+    let db = spec_db("resulttype");
+    let mut d = McpDriver::spawn(&db, &[]).await;
+
+    let init = d
+        .call(
+            "initialize",
+            json!({
+                "protocolVersion": "2026-07-28",
+                "capabilities": {},
+                "clientInfo": { "name": "t", "version": "0" }
+            }),
+        )
+        .await;
+    assert_eq!(init["result"]["protocolVersion"], "2026-07-28", "2026 echoes");
+    assert_eq!(init["result"]["resultType"], "complete");
+
+    let list = d.call("tools/list", json!({})).await;
+    assert_eq!(list["result"]["resultType"], "complete");
+    assert_eq!(list["result"]["ttlMs"], 0);
+    assert_eq!(list["result"]["cacheScope"], "private");
+
+    let ping = d.call("ping", json!({})).await;
+    assert_eq!(ping["result"]["resultType"], "complete");
+
+    d.shutdown().await;
+    cleanup_db(&db);
+}
+
+/// §4.5 request-scope cancel: an id-less `notifications/cancelled` for a
+/// waiting poll's id short-circuits the wait — the poll answers
+/// `cancelled: true` instead of blocking to its timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_notification_aborts_poll() {
+    let mock = MockHttp::start().await;
+    let db = spec_db("req-cancel");
+    let mut d = McpDriver::spawn(&db, &[]).await;
+    d.notify("notifications/initialized", json!({})).await;
+
+    // One slow job, so the poll is genuinely waiting.
+    d.tool("enqueue_downloads", json!({ "urls": [mock.url("/slow/5000")] }))
+        .await;
+
+    // Fire the poll without reading, then cancel its request id. The
+    // reader task fast-paths the id-less notification the moment it reads
+    // it — the waiting poll wakes on the notify.
+    let poll_id = d
+        .send_request(
+            "tools/call",
+            json!({
+                "name": "poll_completed",
+                "arguments": { "max_items": 5, "wait_ms": 8000 }
+            }),
+        )
+        .await;
+    d.send_raw(
+        &serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": poll_id, "reason": "test" }
+        }))
+        .unwrap(),
+    )
+    .await;
+
+    let resp = d.read_response().await;
+    assert_eq!(resp["id"].as_i64(), Some(poll_id), "id echo: {resp}");
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    let rep: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(rep["cancelled"], true, "fast-path cancelled report: {rep}");
+
+    d.shutdown().await;
+    cleanup_db(&db);
+}
+
+/// §4.6 logLevel gate (SEP-2577): heartbeat frames ride stdout while the
+/// client is on the legacy leg; a modern leg without `logLevel` goes
+/// silent; `logLevel` re-opens the gate. The poll-field heartbeats ride
+/// regardless of the gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn log_level_gate() {
+    let mock = MockHttp::start().await;
+    let db = spec_db("loglevel");
+    let mut d = McpDriver::spawn(&db, &[]).await;
+
+    // Legacy leg: initialize with no _meta version at all.
+    d.call(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "t", "version": "0" }
+        }),
+    )
+    .await;
+    d.tool("enqueue_downloads", json!({ "urls": [mock.url("/slow/400")] }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let poll = d
+        .tool("poll_completed", json!({ "max_items": 1, "wait_ms": 100 }))
+        .await;
+    let frames = d.drain_notifications();
+    assert!(
+        frames.iter().any(|f| f["method"] == "notifications/message"),
+        "legacy leg emits heartbeat frames: {frames:?}"
+    );
+    assert!(
+        !poll["heartbeats"].as_array().unwrap().is_empty(),
+        "poll-field heartbeats ride regardless: {poll}"
+    );
+
+    // Modern leg, no logLevel: gate closed — the frames go silent.
+    d.call(
+        "ping",
+        json!({
+            "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" }
+        }),
+    )
+    .await;
+    d.tool("enqueue_downloads", json!({ "urls": [mock.url("/slow/400")] }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let poll = d
+        .tool("poll_completed", json!({ "max_items": 1, "wait_ms": 100 }))
+        .await;
+    let frames = d.drain_notifications();
+    assert!(
+        frames.iter().all(|f| f["method"] != "notifications/message"),
+        "modern leg without logLevel is silent: {frames:?}"
+    );
+    assert!(
+        !poll["heartbeats"].as_array().unwrap().is_empty(),
+        "the gate does not touch the poll field: {poll}"
+    );
+
+    // Modern + logLevel: gate re-opens.
+    d.call(
+        "ping",
+        json!({
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/logLevel": "info"
+            }
+        }),
+    )
+    .await;
+    d.tool("enqueue_downloads", json!({ "urls": [mock.url("/slow/400")] }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    d.tool("poll_completed", json!({ "max_items": 1, "wait_ms": 100 }))
+        .await;
+    let frames = d.drain_notifications();
+    assert!(
+        frames.iter().any(|f| f["method"] == "notifications/message"),
+        "logLevel re-opens the gate: {frames:?}"
     );
 
     d.shutdown().await;
