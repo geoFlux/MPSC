@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Driving protocol / wire contract
+    url: https://github.com/geoFlux/mpsc-mcp/blob/main/docs/PROTOCOL.md
+    about: Versions, resultType, -32022, the logLevel gate, and the tasks lifecycle.

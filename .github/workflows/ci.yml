@@ -1,0 +1,30 @@
+name: CI
+
+# cargo test, both platforms — the suite is in-process (mock HTTP over
+# TcpListener, FaultyFetcher, McpDriver over the real binary) with no
+# external fixtures, so CI needs nothing but a Rust toolchain.
+# Run it by hand: cargo test --no-fail-fast
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test
+        run: cargo test --no-fail-fast

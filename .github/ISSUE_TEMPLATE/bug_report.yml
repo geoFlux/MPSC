@@ -1,0 +1,40 @@
+name: Bug report
+description: Something misbehaves — a fetch, a poll, a task, the wire
+labels: [bug]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you called, what came back (or did not), and what you expected.
+      placeholder: |
+        enqueue_downloads([...]) → {queued: 4, status: "running"}
+        poll_completed → ...
+        expected: ...
+    validations:
+      required: true
+  - type: textarea
+    id: frames
+    attributes:
+      label: Frames
+      description: The JSON-RPC frames involved, if you have them (request + response(s)).
+      render: text
+  - type: dropdown
+    id: era
+    attributes:
+      label: Wire era
+      description: Which leg were you on?
+      options:
+        - Legacy (no `_meta` — 2024/2025-style client)
+        - Modern (`_meta` with `io.modelcontextprotocol/protocolVersion` ≥ 2026-07-28)
+        - Tasks-capable (client declares `tasks`)
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Rust version, `mpsc-mcp --version` or commit, host agent if any.
+    validations:
+      required: true

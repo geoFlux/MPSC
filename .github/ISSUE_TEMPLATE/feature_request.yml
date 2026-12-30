@@ -1,0 +1,35 @@
+name: Feature request
+description: A new tool, report field, or protocol behaviour
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do that the server does not let you do yet?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: The shape you have in mind — tool/method name, params, response fields.
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Surface
+      options:
+        - Tool (tools/call)
+        - Tasks method (tasks/*)
+        - Dual-era wire (versioning, resultType, discover)
+        - Pipeline behaviour (pool, ring, budget, policy)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: compat
+    attributes:
+      label: Compatibility note
+      description: Must the legacy leg keep working? Does a 2025 client need to ignore it?
