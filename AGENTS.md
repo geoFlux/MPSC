@@ -14,13 +14,12 @@ This server exists so the chat model never blocks on I/O. The loop, in order:
    elapsed_ms, digest}`. A poll waits only for the *first* item and then
    takes whatever else is already buffered — expect several small batches on
    trickle arrival; that is normal, not a bug. The response also carries
-   **`heartbeats`** — the push-model observability channel (taskrunner's
-   `tasks$` analogue): one `{seq, job_id, url, event, text}` per task
-   lifecycle event since the last poll. `text` is a ready-to-print
-   `task#N started <url>` line, so each task announces itself the moment it
-   claims — the pipeline *feels* faster. They're buffered separately from the
-   result ring, so they never eat `max_items` slots (perceived responsiveness,
-   `bridge-research/throughput-vs-responsiveness.md` §8).
+   **`heartbeats`** — the push-model observability channel: one
+   `{seq, job_id, url, event, text}` per task lifecycle event since the last
+   poll. `text` is a ready-to-print `task#N started <url>` line, so each task
+   announces itself the moment it claims — the pipeline *feels* faster.
+   They're buffered separately from the result ring, so they never eat
+   `max_items` slots.
 3. **Read digests, not payloads.** Digests are ≤1200 chars. Call
    `get_payload(job_id)` only when a digest is not enough — full text lives
    in SQLite and every poll/get response costs context tokens.
@@ -39,14 +38,15 @@ exhausted; stop polling.
 
 Operational notes:
 
-- stdout is JSON-RPC framing; **all logs go to stderr** (Strata child
-  process hygiene).
+- stdout is JSON-RPC framing; **all logs go to stderr** (host child-process
+  hygiene).
 - **True-push notifier.** Heartbeats are mirrored onto a channel and emitted as
   `notifications/message` frames on stdout (the push path, `set_notify_tx`).
-  Strata's current MCP client (`dsh-mcp-client`) wires only `tools/list_changed`
-  and drops every other notification, so the **poll-field (`heartbeats`) is the
-  delivery that works today**; the frames are forward-compatible — they flow the
-  moment a client surfaces them. `throughput-vs-responsiveness.md` §8.
+  Many MCP clients wire only `tools/list_changed` and drop every other
+  notification, so the **poll-field (`heartbeats`) is the delivery that works
+  today**; the frames are forward-compatible — they flow the moment a client
+  surfaces them (and on the modern leg, the SEP-2577 logLevel gate governs:
+  `docs/PROTOCOL.md`).
 - Worker-level summarization activates only when `BP_SUMMARIZER_URL` is set
   (e.g. a llama.cpp server slot); otherwise digests are plain previews.
 - `task_prompt` steers summarization per enqueue — state what the reader
@@ -54,17 +54,18 @@ Operational notes:
 - Failure modes worth knowing: a fetch error still publishes (`status:
   "error"`), a non-2xx publishes (`status: "http"`, body discarded). Neither
   stalls the queue.
-- **Tests:** `cargo test` — 76 tests, in-process harness
+- **Tests:** `cargo test` — 95 tests, in-process harness
   (`tests/common/mod.rs`), plus an end-to-end stdio smoke driving the real
   binary (handshake, the 8-tool list, out-of-order drain, SQLite offload,
-  cancel/respawn, `enqueue_tree` DOI/URL dedup). `TESTS.md` maps each SQLite
-  testing lesson to its test, documents the two real bugs the leak test found
-  on first run (late-worker token binding; Notify waker-None missed wake), and
-  records mutation results (`tools/mutation_test.py`).
+  cancel/respawn, `enqueue_tree` DOI/URL dedup, a full tasks lifecycle over
+  stdio). `docs/TESTS.md` maps each SQLite testing lesson to its test,
+  documents the two real bugs the leak test found on first run (late-worker
+  token binding; Notify waker-None missed wake), and records mutation results
+  (`tools/mutation_test.py`).
 - **Pool size:** default 16 (`BP_WORKERS`); per-enqueue `workers` overrides
   for the generation that enqueue spawns. Chosen by sweep
   (`tools/worker_sweep.py`): 10→16 is +77% throughput with p95 27–34 ms;
-  ring 32 = 2× headroom over 16 workers. Sweep table in TESTS.md.
+  ring 32 = 2× headroom over 16 workers. Sweep table in `docs/TESTS.md`.
 
 ## Dynamic task tree (spec §6)
 
@@ -113,3 +114,51 @@ and pushes children into the backlog; `enqueue_tree` is the tool surface over
 that drain, and `spawn_crawl` always forces `dedupe` on. 12 tests in
 `tests/task_tree.rs` + an end-to-end DOI/URL dedup proof over stdio in
 `tests/stdio_smoke.rs`.
+
+## MCP tasks (2026-07-28)
+
+When the client declares the tasks capability (`_meta` clientCapabilities
+`.tasks`, or the `io.modelcontextprotocol/tasks` extension leg), the first
+enqueue of a generation mints a **task** — one per generation, id
+`gen_{8hex}` — and the tool result carries the handle in both families:
+`resultType: "task"` plus a nested `task` object alongside the intact
+`content[]`, so a client that ignores the handle is unharmed.
+
+- A 250 ms monitor maps generation state → status: running → `working`,
+  paused → `input_required`, failed → `failed`, cancelled → `cancelled`,
+  work-done → `completed`. **Completion is work-done, not ring-empty** —
+  unread ring items do not hold the task open, and an orchestrator that
+  never polls still converges.
+- `statusMessage` bridges the heartbeat channel ("working — 3 queued, 2
+  running · task#5 started https://…"; "tripwire: 3 errors ≥ 2 — awaiting
+  resume or cancel"), so a tasks-capable client sees progress without
+  polling.
+- `tasks/get` / `tasks/list` / `tasks/result` / `tasks/cancel` round it out;
+  `tasks/result` returns the terminal counters (completed/cancelled) or the
+  `-32603` error envelope (failed). `tasks/update` is a proposal-only
+  superset (resume/cancel steering), not yet in the SDK.
+- Tasks persist in SQLite; a task left non-terminal at boot is marked
+  `failed` — "interrupted: server restarted".
+- Full contract: `docs/PROTOCOL.md`.
+
+## Dual-era wire
+
+One process speaks two eras. No `_meta` on requests → the legacy leg,
+byte-identical to the 2025 contract. A 2026-07-28 client (`_meta`
+protocolVersion per request) gets:
+
+- `initialize` **negotiated, not echoed** (unknown version → the
+  2024-11-05 wire floor); `server/discover` as the one-call cold-start
+  probe; `resultType: "complete"` on every result; `ttlMs: 0` +
+  `cacheScope: "private"` on tools/list.
+- An unknown `_meta` version errors `-32022` with `data.{supported,
+  requested}` before the method runs.
+- The **logLevel gate** (SEP-2577): `notifications/message` heartbeat frames
+  flow on the legacy leg, or once the client declares `_meta logLevel`; the
+  poll-field `heartbeats` ride regardless — that is the delivery that always
+  works.
+- A `notifications/cancelled` with no requestId short-circuits a waiting
+  poll (`cancelled: true`) without touching the queue — abort the *wait*,
+  not the *work*.
+
+Contract detail: `docs/PROTOCOL.md`.

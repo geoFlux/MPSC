@@ -2,7 +2,7 @@
 
 Host: i9-13900KF / 64 GB / RTX 4080, Win 11 build 26300. Debug build,
 loopback fixture server (`tools/fixture_server.py`, threaded), GPU idle for
-the bench itself (the bench is network- and CPU-bound; the Strata chat model
+the bench itself (the bench is network- and CPU-bound; the host chat model
 was resident but idle). Reproduce:
 
 ```powershell

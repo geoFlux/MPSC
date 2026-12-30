@@ -1,7 +1,7 @@
 # TESTS.md — the mpsc-mcp suite, and what SQLite's testing doc bought us
 
-Run: `cargo test` (debug). 49 tests: 7 lib unit + 11 anomaly + 14 boundaries
-+ 5 http_fetch + 11 spec_conformance + 1 stdio_smoke.
+Run: `cargo test` (debug). 95 tests: 29 lib unit + 11 anomaly + 14 boundaries
++ 5 http_fetch + 16 spec_conformance + 1 stdio_smoke + 12 task_tree + 7 tasks.
 
 Harness lives in the repo (`tests/common/mod.rs`), all in-process Rust:
 
@@ -22,12 +22,12 @@ left, and it's a bench, not a test).
 
 ## The lesson → test map
 
-| SQLite lesson (`bridge-research/sqlite-testing-strategy.md`) | Where it lands |
+| SQLite testing lesson | Where it lands |
 |---|---|
 | **Determinism first** — assert state, counters, order; wall clocks only as deadlock guards, never as measurements | Every test asserts counters/report fields/order; `wait_until` polls *state*, never sleeps-then-hopes; deadlines (10–25 s) only fail a stuck test |
 | **Anomaly / fault-injection loops** — rig fault point N, loop until clean, fail-once *and* fail-always | `anomaly.rs`: `fetch_fault_loop_fail_once` / `_fail_always`, `http_fetch_fault_loop_fail_once` (real sockets through `MockHttp::set_fail_at`), `store_fault_loop_fail_once` / `_fail_always` (injected `put` failure publishes the digest anyway; `get_payload` misses only the failed job) |
 | **Harness in the repo** | `tests/common/mod.rs` — in-process mock + driver, no Python |
-| **Tests are the spec** — "a bug is not fixed until a test exhibits it" | `spec_conformance.rs`: poll/cancel report-field contracts, exhaustion invariant, `get_payload` retrieval (the spec-01 gap), store status mapping + REPLACE contract, stdio surface (−32700, −32601, ping, silent notifications, version echo/fallback, every tool-error path, max_chars truncation, stdout hygiene) |
+| **Tests are the spec** — "a bug is not fixed until a test exhibits it" | `spec_conformance.rs`: poll/cancel report-field contracts, exhaustion invariant, `get_payload` retrieval (the spec-01 gap), store status mapping + REPLACE contract, stdio surface (−32700, −32601, ping, silent notifications, version echo/fallback, every tool-error path, max_chars truncation, stdout hygiene), **dual-era wire** (`server/discover` shape, −32022 on an unknown `_meta` version, `resultType` sweep, request-scope `notifications/cancelled` aborting a poll, the SEP-2577 logLevel gate) |
 | **Resource-leak tracking** — count live resources on every run | `three_generations_no_worker_leak`, `cancel_mid_flight_race` via `Counters.live_workers` — **these found two real bugs on the first run** (below) |
 | **Track resources on every run / conservation** | `counter_conservation_across_churn`: at quiescence `enqueued == completed + cancelled + queued + running + buffered`, re-checked across enqueue/cancel churn |
 | **Mutation testing** | `tools/mutation_test.py` — 10 single-site mutations, results below |
@@ -153,7 +153,16 @@ enqueue (`workers: 32`) when the target is fast and the batch is large.
 - `tests/http_fetch.rs` (5) — content-type gating (incl. json collapse
   branch), non-2xx discard, connection error, mid-body chunk error,
   slow fixture full stack.
-- `tests/spec_conformance.rs` (11) — report contracts ×3, retrieval ×2,
-  protocol ×2, tool errors ×1, workers param over MCP ×1, stdout hygiene ×1.
+- `tests/spec_conformance.rs` (16) — report contracts ×3, retrieval ×2,
+  protocol ×2, tool errors ×1, workers param over MCP ×1, stdout hygiene ×1,
+  dual-era wire ×5 (discover shape, −32022, resultType sweep,
+  request-scope cancel, logLevel gate).
 - `tests/stdio_smoke.rs` (1) — pre-existing lifecycle smoke.
-- lib unit (7) — pre-existing strip/digest/poll/cancel/backpressure.
+- `tests/task_tree.rs` (12) — §6 generator/dedupe/budget/policy + MCP tree
+  tools.
+- `tests/tasks.rs` (7) — task lifecycle ×5 (working→completed, tripwire
+  input_required→resume, cancel, fail_fast, interrupted-on-restart), the
+  heartbeat bridge, and a full tasks lifecycle over stdio (enqueue→monitor→
+  tasks/get/result/list, cancel path, legacy leg unharmed).
+- lib unit (29) — strip/digest/poll/cancel/backpressure + pipeline counter,
+  tree, and generator units.

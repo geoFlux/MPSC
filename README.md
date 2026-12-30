@@ -1,10 +1,13 @@
 # mpsc-mcp
 
 Decoupled **MPSC backpressure pipeline** for local LLM chat agents, served as
-a stdio MCP server (JSON-RPC 2.0, newline-delimited). Reference
-implementation of `AutoVetticAi/MPSC Back pressure LLM Pipeline/01_MPSC_Backpressure_Architecture_Spec.md`
-(v3 — Rust); companion guide: `02_Rust_MCP_Implementation_Guide.md` next to
-the spec.
+a stdio MCP server (JSON-RPC 2.0, newline-delimited). Reference implementation
+of the MPSC backpressure architecture spec (v3 — Rust), speaking the
+**2026-07-28 dual-era wire** with the MCP **tasks** extension: a client that
+never sends `_meta` gets the legacy contract, a modern client gets version
+negotiation, `server/discover`, and task handles per generation. The wire
+contract is [`docs/PROTOCOL.md`](docs/PROTOCOL.md); the driving protocol is
+[`AGENTS.md`](AGENTS.md).
 
 An LLM cannot fetch while it waits: a tool call halts token generation at the
 stop token, the host fetches, prefill re-runs. Native parallel tool calling
@@ -44,13 +47,18 @@ Eight tools — the four core plus the §6 dynamic-task-tree surface:
 Full payloads live in SQLite (`payloads.db`, WAL); the ring carries 100–200
 token digests only, so poll responses never bloat the context window.
 
+Tasks-capable clients also get `tasks/get` / `tasks/list` / `tasks/result` /
+`tasks/cancel` (plus a proposal-only `tasks/update`): one task per generation,
+a 250 ms monitor bridging heartbeats into `statusMessage`, and a terminal
+result carrying the counters. Completion is work-done, not ring-empty.
+
 ## Build & run
 
 ```powershell
 cargo build --release          # target\release\mpsc-mcp.exe
 python tools\fixture_server.py 18099   # optional fixture for tests/bench
-cargo test                     # 76 tests (in-process + a stdio end-to-end smoke)
-cargo run --example bench      # baseline benchmark (see BENCH.md)
+cargo test                     # 95 tests (in-process + a stdio end-to-end smoke)
+cargo run --example bench      # baseline benchmark (see docs/BENCH.md)
 ```
 
 Baseline (2026-12-27, debug, loopback, K=10): 40 mixed-delay URLs — 50.9 s
@@ -66,7 +74,7 @@ answered at **3.00 s vs 38.4 s serial (12.8×)**.
 | `BP_FETCH_TIMEOUT_S` | 15 | Per-fetch timeout |
 | `BP_PREVIEW_CHARS` | 1200 | Ring-buffer digest size |
 | `BP_MAX_BODY_BYTES` | 8 MiB | Per-response body cap |
-| `BP_USER_AGENT` | `mpsc-mcp/0.1 (…)`) | Outbound UA |
+| `BP_USER_AGENT` | `mpsc-backpressure-mcp/0.3` | Outbound UA |
 | `BP_DB` | `<exe dir>\payloads.db` | SQLite offload path |
 | `BP_SUMMARIZER_URL` | — | OpenAI-compatible endpoint (llama.cpp server) for worker-level summarization |
 | `BP_SUMMARIZER_MODEL` | `local-model` | Model name sent to the summarizer |
@@ -91,21 +99,23 @@ into the profile as:
 ```
 
 Tools then appear to the chat model as `mcp__custom-<id>__*`. (Equivalent
-plugin form: `@deepseek-ai/dsh-mcp-client`, `transport: "stdio"` — the same
-shape the built-in strata-memory/visual-browser servers use.)
+plugin form: `@deepseek-ai/dsh-mcp-client`, `transport: "stdio"`.)
 
 ## Layout
 
 ```text
 src/lib.rs         module decls + the logln! macro (lib/bin split so tests link in-process)
-src/main.rs        stdio JSON-RPC loop, env config, tool dispatch (8 tools), stderr logging
+src/main.rs        stdio JSON-RPC loop, env config, tool + tasks dispatch, stderr logging
 src/pipeline.rs    Pipeline: backlog, pool, ring, cancel generations, §6 crawl drain + unit tests
+src/tasks.rs       MCP tasks: TaskRecord, status mapping, monitor task, result builder
 src/fetch.rs       HttpFetcher (reqwest/rustls), HTML→text, digest, Summarizer
-src/store.rs       SQLite offload (rusqlite, WAL)
+src/store.rs       SQLite offload (rusqlite, WAL): payloads + tasks table
 src/tree.rs        §6 task tree: Generator, SeenSet (DOI+URL dedupe), CrawlBudget, ErrorPolicy
-tests/             76 tests: stdio_smoke, task_tree, spec_conformance, anomaly, boundaries, http_fetch
+tests/             95 tests: stdio_smoke, task_tree, tasks, spec_conformance, anomaly, boundaries, http_fetch
 examples/bench.rs      baseline benchmark driver
-tools/             fixture_server.py, worker_sweep.py, mutation_test.py
+tools/             fixture_server.py, worker_sweep.py, mutation_test.py, crawl_tree.py
+docs/              PROTOCOL.md (wire contract), TESTS.md, BENCH.md
+.github/           CI (cargo test), issue templates, CONTRIBUTING.md
 ```
 
 ## Known deviations from spec 01
@@ -120,3 +130,7 @@ tools/             fixture_server.py, worker_sweep.py, mutation_test.py
   generation (spec: cancel + flush ring); a later enqueue respawns the pool.
 - `RunningGuard` (RAII) keeps the `running` counter honest when a fetch
   panics mid-flight — a leaked count would strand polls at `running > 0`.
+- `tasks/update` (resume/cancel steering) is a proposal-only superset — not
+  in the SDK's 2026 registry; documented in `docs/PROTOCOL.md`, not assumed
+  by clients. Task handles emit both families (`resultType: "task"` + nested
+  `task` object alongside intact `content[]`) so 2025 clients are unharmed.
