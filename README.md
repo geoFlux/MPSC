@@ -10,4 +10,5 @@
 
 ## Architecture
 [MPSC Architecture](./01_MPSC_Backpressure_Architecture_Spec.md)
+
 [MPSC-MCP implementation guide](./02_Rust_MCP_Implementation_Guide.md)
