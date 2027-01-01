@@ -3,4 +3,4 @@ payloads.db
 payloads.db-wal
 payloads.db-shm
 __pycache__/
-tools/crawl-out/
+tools/crawl-out//target2

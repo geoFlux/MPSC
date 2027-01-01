@@ -316,7 +316,19 @@ impl Server {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
                 logln!("tools/call {name}");
-                self.call_tool(id_num, name, &args, &params).await
+                let mut result = self.call_tool(id_num, name, &args, &params).await;
+                // §4.1: a 2026-revision client MUST find `resultType` on
+                // every tools/call result — its absent-means-complete
+                // bridge only covers earlier revisions. `start_task`
+                // already stamps "task"; everything else rides "complete".
+                // The legacy leg stays byte-identical: the latch is set
+                // by a modern `_meta` protocolVersion on any request.
+                if self.modern_seen.load(Ordering::SeqCst) {
+                    if let Value::Object(m) = &mut result {
+                        m.entry("resultType".to_string()).or_insert(json!("complete"));
+                    }
+                }
+                result
             }
             "tasks/get" | "tasks/list" | "tasks/result" | "tasks/cancel" | "tasks/update" => {
                 logln!("{method}");
