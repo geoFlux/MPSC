@@ -189,6 +189,13 @@ struct Server {
     /// Set once any request has arrived declaring `_meta.../logLevel`
     /// (SEP-2577): the client wants push frames even on the modern leg.
     log_level_seen: AtomicBool,
+    /// Set once a handshake (`initialize` or `server/discover`) declares
+    /// the tasks capability — top-level `extensions`, `capabilities.tasks`,
+    /// or the `_meta` clientCapabilities leg. A 2026-07-28 client (e.g.
+    /// Strata 0.2.49) declares tasks once at discover and rides only
+    /// `progressToken` on later requests; without this latch its enqueue
+    /// calls would silently fall back to the bare report.
+    client_tasks_seen: AtomicBool,
 }
 
 impl Server {
@@ -240,6 +247,23 @@ impl Server {
         !self.modern_seen.load(Ordering::SeqCst) || self.log_level_seen.load(Ordering::SeqCst)
     }
 
+    /// Handshake latch: note a tasks declaration arriving in an
+    /// `initialize` / `server/discover` params body. Strata-style 2026
+    /// clients declare once (`extensions` or `capabilities.tasks` at the
+    /// top level) and never repeat it per request; per-request
+    /// `_meta.clientCapabilities` keeps working via `wants_tasks`.
+    fn note_client_decls(&self, params: &Value) {
+        if wants_tasks(params)
+            || params
+                .get("extensions")
+                .and_then(|e| e.get(TASKS_EXTENSION_KEY))
+                .is_some()
+            || params.get("capabilities").and_then(|c| c.get("tasks")).is_some()
+        {
+            self.client_tasks_seen.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Dispatch one parsed frame. `None` = id-less (notification): the
     /// reader task already fast-pathed `notifications/cancelled`, so
     /// this just logs the unknown and swallows the rest.
@@ -266,6 +290,7 @@ impl Server {
 
         let result = match method {
             "initialize" => {
+                self.note_client_decls(&params);
                 // Negotiate, don't echo (§4.1): a supported version
                 // echoes back; anything else falls back to the wire
                 // floor. resultType rides the 2026 envelope.
@@ -289,13 +314,19 @@ impl Server {
                 })
             }
             "server/discover" => {
+                self.note_client_decls(&params);
                 // The 2026 leg's cold-start probe (SDK rev2026
                 // registry): supported versions + capabilities +
                 // serverInfo, with the DiscoverResult cache fields.
+                // Tasks ride the result's top-level `extensions` too —
+                // that is where a 2026-07-28 client probes first
+                // (Strata's negotiateMcpConnection reads
+                // result.extensions / capabilities.tasks).
                 json!({
                     "supportedVersions": SUPPORTED_VERSIONS,
                     "capabilities": self.capabilities(),
                     "serverInfo": self.server_info(),
+                    "extensions": { TASKS_EXTENSION_KEY: {} },
                     "ttlMs": 0,
                     "cacheScope": "private",
                     "resultType": "complete",
@@ -403,8 +434,10 @@ impl Server {
                 let rep = self.pipe.enqueue_workers(urls, task_prompt, workers).await;
                 // §5.1: a tasks-capable client gets the task handle
                 // riding the CallToolResult (content stays intact); a
-                // plain client gets the bare report, as before.
-                if wants_tasks(params) {
+                // plain client gets the bare report, as before. The
+                // handshake latch covers clients that declared tasks at
+                // discover and ride only progressToken afterwards.
+                if wants_tasks(params) || self.client_tasks_seen.load(Ordering::SeqCst) {
                     self.start_task(json!(rep), queue_id).await
                 } else {
                     tool_text(json!(rep))
@@ -481,7 +514,7 @@ impl Server {
                     "budget_children": budget.max_children,
                     "budget_depth": budget.max_depth,
                 });
-                if wants_tasks(params) {
+                if wants_tasks(params) || self.client_tasks_seen.load(Ordering::SeqCst) {
                     self.start_task(rep, None).await
                 } else {
                     tool_text(rep)
@@ -936,6 +969,7 @@ async fn main() -> anyhow::Result<()> {
         payload_chars: cfg.payload_chars,
         modern_seen: AtomicBool::new(false),
         log_level_seen: AtomicBool::new(false),
+        client_tasks_seen: AtomicBool::new(false),
     };
 
     // --- reader task: stdin lines → frame channel. The fast path

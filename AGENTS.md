@@ -118,9 +118,10 @@ that drain, and `spawn_crawl` always forces `dedupe` on. 12 tests in
 ## MCP tasks (2026-07-28)
 
 When the client declares the tasks capability (`_meta` clientCapabilities
-`.tasks`, or the `io.modelcontextprotocol/tasks` extension leg), the first
-enqueue of a generation mints a **task** — one per generation, id
-`gen_{8hex}` — and the tool result carries the handle in both families:
+`.tasks`, or the `io.modelcontextprotocol/tasks` extension leg — or once at
+the `initialize`/`server/discover` handshake, which latches for the whole
+connection), the first enqueue of a generation mints a **task** — one per
+generation, id `gen_{8hex}` — and the tool result carries the handle in both families:
 `resultType: "task"` plus a nested `task` object alongside the intact
 `content[]`, so a client that ignores the handle is unharmed.
 

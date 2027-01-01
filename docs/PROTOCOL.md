@@ -113,6 +113,16 @@ _meta["io.modelcontextprotocol/clientCapabilities"].extensions["io.modelcontextp
 Detection is per-request: the first tasks-capable enqueue mints the task;
 later enqueues in the same generation reuse it.
 
+**Handshake latch.** A 2026-07-28 client (e.g. Strata 0.2.49's
+`negotiateMcpConnection`) declares tasks **once** — top-level `extensions`
+or `capabilities.tasks` in the `initialize` / `server/discover` params —
+and never repeats it; later requests ride only `_meta.progressToken`. The
+server latches such a declaration (`client_tasks_seen`) in both handshake
+arms, so the latch alone is enough to mint task handles on every enqueue of
+the connection. `server/discover` also answers with tasks on the result's
+top-level `extensions` (`{"io.modelcontextprotocol/tasks": {}}`), because
+that is where 2026 clients probe first.
+
 ### Lifecycle
 
 A monitor task ticks every **250 ms** and maps generation state → task status:
