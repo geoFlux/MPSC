@@ -66,6 +66,15 @@ fn glyph(status: &TaskStatus) -> &'static str {
     }
 }
 
+/// Roster icon: finished tasks that warned get their own glyph so the
+/// warnings are visible at a glance in the final output.
+fn roster_glyph(t: &mpsc_mcp::job::TaskInfo) -> &'static str {
+    match t.status {
+        TaskStatus::Finished if !t.warnings.is_empty() => "⚠",
+        _ => glyph(&t.status),
+    }
+}
+
 fn bar(done: usize) -> String {
     let filled = (done * BAR_WIDTH) / TOTAL;
     paint(CYAN, &"█".repeat(filled)) + &paint(DIM, &"░".repeat(BAR_WIDTH - filled))
@@ -227,8 +236,10 @@ async fn main() {
             .filter(|i| i.status == TaskStatus::Running)
             .collect();
         running.sort_by_key(|i| i.start_ms.unwrap_or(i.enter_ms));
-        if running.is_empty() {
-            let _ = write!(frame, "{}\n", paint(DIM, "  (none)"));
+        // Pad to LIMIT rows with <none> so the frame height never changes
+        // mid-run (no jitter while tasks come and go).
+        for _ in running.len()..LIMIT {
+            let _ = write!(frame, "{}\n", paint(DIM, "  <none>"));
         }
         for t in &running {
             let _ = write!(
@@ -252,8 +263,9 @@ async fn main() {
             .collect();
         recent.sort_by_key(|i| std::cmp::Reverse(i.finish_ms.unwrap_or(0)));
         recent.truncate(RECENT_ROWS);
-        if recent.is_empty() {
-            let _ = write!(frame, "{}\n", paint(DIM, "  (none yet)"));
+        // Pad to RECENT_ROWS with <none> — same fixed-height contract.
+        for _ in recent.len()..RECENT_ROWS {
+            let _ = write!(frame, "{}\n", paint(DIM, "  <none>"));
         }
         for t in &recent {
             let _ = write!(
@@ -389,7 +401,10 @@ async fn main() {
     for t in &infos {
         let (glyph, note) = match t.status {
             TaskStatus::Finished => (
-                paint(GREEN, glyph(&t.status)),
+                paint(
+                    if t.warnings.is_empty() { GREEN } else { YELLOW },
+                    roster_glyph(t),
+                ),
                 if t.warnings.is_empty() {
                     "completed successfully".to_string()
                 } else {
