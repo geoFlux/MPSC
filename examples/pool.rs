@@ -193,10 +193,11 @@ async fn main() {
         for t in &recent {
             let _ = write!(
                 frame,
-                "  {} {} {}\n",
+                "  {} {} {}  {}\n",
                 paint(GREEN, glyph(&t.status)),
                 paint(CYAN, &format!("{:<9}", t.name)),
                 fmt_task_time(t.task_time_ms),
+                paint(DIM, "completed successfully"),
             );
         }
 
