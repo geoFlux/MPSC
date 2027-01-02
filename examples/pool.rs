@@ -341,8 +341,30 @@ async fn main() {
     }
     println!("  cancelled: {}", result.cancelled);
     println!("  warnings:  {}", result.warnings.len());
+    // The error that ended the run, printed in full alongside the summary:
+    // which task, what it reported, and the cascade it caused.
     if let Some(err) = &result.error {
-        println!("  {} {}", paint(RED, "error:"), err.message);
+        let failed_task = infos.iter().find(|i| i.status == TaskStatus::Errored);
+        println!();
+        println!("  {} {}", paint(BOLD, &paint(RED, "✖ job error")), paint(DIM, "— fail-fast: the job cancels on first task error"));
+        match failed_task {
+            Some(t) => {
+                println!(
+                    "    task:    {}{}",
+                    paint(CYAN, &t.name),
+                    t.status_text
+                        .as_deref()
+                        .map(|s| format!("  {}", paint(DIM, &format!("(last status: {s})"))))
+                        .unwrap_or_default(),
+                );
+            }
+            None => println!("    task:    {}", paint(DIM, "(unknown)")),
+        }
+        println!("    message: {}", paint(RED, &err.message));
+        println!(
+            "    cascade: {} canceled before finishing",
+            paint(MAGENTA, &canceled_count.to_string()),
+        );
     }
 
     std::process::exit(if result.error.is_some() { 1 } else { 0 });
