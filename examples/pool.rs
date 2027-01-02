@@ -65,6 +65,26 @@ fn fmt_task_time(ms: u64) -> String {
     format!("{:>5.1}s", ms as f64 / 1000.0)
 }
 
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Live task time: `task_time_ms` is only stamped at completion (the Rust
+/// stand-in for task-runner's 1 Hz tick), so running tasks compute elapsed
+/// from `start_ms` instead.
+fn fmt_live_time(t: &mpsc_mcp::job::TaskInfo, now: i64) -> String {
+    match t.status {
+        TaskStatus::Running => match t.start_ms {
+            Some(start) => fmt_task_time(now.saturating_sub(start).max(0) as u64),
+            None => fmt_task_time(t.task_time_ms),
+        },
+        _ => fmt_task_time(t.task_time_ms),
+    }
+}
+
 // --------------------------------------------------------------- task defs
 
 /// 100 tasks, durations cycling 1..10s so every duration appears 10 times.
@@ -155,7 +175,7 @@ async fn main() {
                 "  {} {}  {}  {}\n",
                 paint(YELLOW, glyph(&t.status)),
                 paint(CYAN, &format!("{:<9}", t.name)),
-                fmt_task_time(t.task_time_ms),
+                fmt_live_time(t, now_ms()),
                 paint(DIM, t.status_text.as_deref().unwrap_or("")),
             );
         }
