@@ -159,6 +159,43 @@ async fn extract_cites(
 
 // --------------------------------------------------------------------- main
 
+/// One rendered tree row — shared by the live frame and the final tree.
+/// Glyph: green ✔ finished, yellow ⚠ finished-with-warnings, red ✖ errored,
+/// magenta ⊘ canceled, yellow ▶ running, dim ○ waiting. Note: the warning
+/// text yellow, the error message red, the last status text dim.
+fn tree_row(node: &Node, t: &mpsc_mcp::job::TaskInfo) -> String {
+    let indent = "  ".repeat(node.depth);
+    let branch = if node.depth == 0 { "" } else { "└ " };
+    let note = if !t.warnings.is_empty() {
+        paint(YELLOW, &t.warnings.join("; "))
+    } else if t.status == TaskStatus::Errored {
+        paint(
+            RED,
+            t.error.as_ref().map(|e| e.message.as_str()).unwrap_or("errored"),
+        )
+    } else {
+        paint(DIM, t.status_text.as_deref().unwrap_or(""))
+    };
+    let g = if t.status == TaskStatus::Finished && !t.warnings.is_empty() {
+        paint(YELLOW, "⚠")
+    } else {
+        paint(
+            if t.status == TaskStatus::Finished { GREEN }
+            else if t.status == TaskStatus::Errored { RED }
+            else if t.status == TaskStatus::Canceled { MAGENTA }
+            else if t.status == TaskStatus::Running { YELLOW }
+            else { DIM },
+            glyph(&t.status),
+        )
+    };
+    format!(
+        "{indent}{branch}{g} {} {}  {}\n",
+        paint(CYAN, &format!("{:<20}", node.name)),
+        live_time(t),
+        note,
+    )
+}
+
 #[tokio::main]
 async fn main() {
     let papers = corpus();
@@ -268,36 +305,7 @@ async fn main() {
         );
 
         for (node, t) in nodes.iter().zip(infos.iter()) {
-            let indent = "  ".repeat(node.depth);
-            let branch = if node.depth == 0 { "" } else { "└ " };
-            let note = if !t.warnings.is_empty() {
-                paint(YELLOW, &format!("⚠ {}", t.warnings.join("; ")))
-            } else if t.status == TaskStatus::Errored {
-                paint(
-                    RED,
-                    t.error.as_ref().map(|e| e.message.as_str()).unwrap_or("errored"),
-                )
-            } else {
-                paint(DIM, t.status_text.as_deref().unwrap_or(""))
-            };
-            let g = if !t.warnings.is_empty() && t.status == TaskStatus::Finished {
-                paint(YELLOW, "⚠")
-            } else {
-                paint(
-                    if t.status == TaskStatus::Finished { GREEN }
-                    else if t.status == TaskStatus::Errored { RED }
-                    else if t.status == TaskStatus::Running { YELLOW }
-                    else { DIM },
-                    glyph(&t.status),
-                )
-            };
-            let _ = write!(
-                frame,
-                "{indent}{branch}{g} {} {}  {}\n",
-                paint(CYAN, &format!("{:<20}", node.name)),
-                live_time(t),
-                note,
-            );
+            let _ = write!(frame, "{}", tree_row(node, t));
         }
 
         // log-update: go up last_lines, clear to end of screen, print.
@@ -350,6 +358,20 @@ async fn main() {
             paint(DIM, "deduped:"),
             paint(DIM, &dups.iter().map(|d| format!("{d:03}")).collect::<Vec<_>>().join(", ")),
         );
+    }
+
+    // ------------------------------------------------------ the final tree
+    // The whole declared tree with final icons and colors — the frame's
+    // last render, printed for the record.
+
+    println!();
+    println!(
+        "{} {}",
+        paint(BOLD, &paint(DIM, " final tree ")),
+        paint(DIM, &format!("{total} nodes")),
+    );
+    for (node, t) in nodes.iter().zip(infos.iter()) {
+        print!("{}", tree_row(node, t));
     }
 
     std::process::exit(if result.error.is_some() { 1 } else { 0 });
