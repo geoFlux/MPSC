@@ -108,10 +108,11 @@ fn fmt_live_time(t: &mpsc_mcp::job::TaskInfo, now: i64) -> String {
 
 /// 100 tasks, durations cycling 1..10s so every duration appears 10 times.
 /// Each task sets status text at the halfway mark, exactly like the TS demo.
-/// Page 042 warns '404 error page not found' before fetching, page 073 warns
-/// '500 internal server error' after — two soft warnings. Page 017
-/// hard-errors partway through: the job cancels on the first task error —
-/// warns are soft, the error is fail-fast.
+/// Page 002 warns '404 error page not found' before fetching, page 003 warns
+/// '500 internal server error' after — two soft warnings, both on early
+/// pages so they land before the error. Page 017 hard-errors partway
+/// through: the job cancels on the first task error — warns are soft,
+/// the error is fail-fast.
 async fn dummy_task(
     ctx: TaskCtx,
     seconds: u64,
@@ -147,8 +148,8 @@ async fn main() {
         let seconds = 1 + (i % 10) as u64;
         let name = format!("get page {:03}", i);
         let outcome = match i {
-            42 => Outcome::Warn404,
-            73 => Outcome::Warn500,
+            2 => Outcome::Warn404,
+            3 => Outcome::Warn500,
             17 => Outcome::Err500,
             _ => Outcome::Ok,
         };
@@ -408,15 +409,18 @@ async fn main() {
                 if t.warnings.is_empty() {
                     "completed successfully".to_string()
                 } else {
-                    t.warnings.join("; ")
+                    paint(YELLOW, &t.warnings.join("; "))
                 },
             ),
             TaskStatus::Errored => (
                 paint(RED, glyph(&t.status)),
-                t.error
-                    .as_ref()
-                    .map(|e| e.message.clone())
-                    .unwrap_or_else(|| "errored".to_string()),
+                paint(
+                    RED,
+                    t.error
+                        .as_ref()
+                        .map(|e| e.message.as_str())
+                        .unwrap_or("errored"),
+                ),
             ),
             TaskStatus::Canceled => (
                 paint(MAGENTA, glyph(&t.status)),
