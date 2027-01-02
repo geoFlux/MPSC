@@ -104,7 +104,7 @@ async fn main() {
     let mut builder = JobBuilder::new().limit_in_flight(LIMIT).section("pool");
     for i in 0..TOTAL {
         let seconds = 1 + (i % 10) as u64;
-        let name = format!("task-{:03}", i);
+        let name = format!("getting page {:03}", i);
         // The closure only needs the position for the duration; the display
         // name is whatever was registered with .task().
         builder = builder.task(&name, move |ctx: TaskCtx| async move {
@@ -174,7 +174,7 @@ async fn main() {
                 frame,
                 "  {} {}  {}  {}\n",
                 paint(YELLOW, glyph(&t.status)),
-                paint(CYAN, &format!("{:<9}", t.name)),
+                paint(CYAN, &format!("{:<18}", t.name)),
                 fmt_live_time(t, now_ms()),
                 paint(DIM, t.status_text.as_deref().unwrap_or("")),
             );
@@ -195,7 +195,7 @@ async fn main() {
                 frame,
                 "  {} {} {}  {}\n",
                 paint(GREEN, glyph(&t.status)),
-                paint(CYAN, &format!("{:<9}", t.name)),
+                paint(CYAN, &format!("{:<18}", t.name)),
                 fmt_task_time(t.task_time_ms),
                 paint(DIM, "completed successfully"),
             );
