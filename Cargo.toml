@@ -1,6 +1,6 @@
 [package]
 name = "mpsc-mcp"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Decoupled MPSC backpressure pipeline for local LLM chat agents — MCP server over stdio (JSON-RPC 2.0)"
 license = "MIT"

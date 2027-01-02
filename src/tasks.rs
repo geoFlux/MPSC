@@ -40,8 +40,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
-
 use crate::pipeline::{CounterSnapshot, Fetcher, Pipeline};
 use crate::store::Store;
 
@@ -230,69 +228,10 @@ pub fn status_message(
     }
 }
 
-/// The terminal `result` payload (what `tasks/result` serves as
-/// `structuredContent`). Completed carries the final counters; failed
-/// carries an error object; cancelled carries the cancel accounting.
-pub fn build_result(status: TaskStatus, snap: &CounterSnapshot) -> Value {
-    match status {
-        TaskStatus::Completed => json!({
-            "status": "completed",
-            "note": "generation drained; full payloads live in SQLite — get_payload by job_id",
-            "counters": snap,
-        }),
-        TaskStatus::Failed => json!({
-            "status": "failed",
-            "error": {
-                "code": -32603,
-                "message": "generation failed (fail_fast policy or generator stop)",
-                "data": snap,
-            },
-        }),
-        TaskStatus::Cancelled => json!({
-            "status": "cancelled",
-            "note": "generation cancelled (cancel_queue or tasks/cancel)",
-            "counters": snap,
-        }),
-        _ => json!({ "status": status.as_str(), "counters": snap }),
-    }
-}
-
-// ---------------------------------------------------------- wire shapes
-
-/// The nested `Task` object — SDK 2025 `CreateTaskResultSchema`
-/// (`Result` + `{task: TaskSchema}`).
-pub fn task_handle_json(rec: &TaskRecord) -> Value {
-    json!({
-        "taskId": rec.task_id,
-        "status": rec.status.as_str(),
-        "ttl": rec.ttl_ms,
-        "createdAt": iso8601(rec.created_at_ms),
-        "lastUpdatedAt": iso8601(rec.updated_at_ms),
-        "pollInterval": TASK_POLL_INTERVAL_MS,
-        "statusMessage": rec.status_msg,
-    })
-}
-
-/// Flat Task fields merged into the result — the `tasks/get` /
-/// `tasks/list` wire shape (SDK 2025: Result merged flat with Task
-/// fields), plus `resultType`, the live `progress` counters and the
-/// recent `statusMessages` (heartbeat tail, newest last).
-pub fn task_wire_json(rec: &TaskRecord, status_messages: &[String]) -> Value {
-    let progress: Value =
-        serde_json::from_str(&rec.counters_json).unwrap_or_else(|_| json!({}));
-    json!({
-        "resultType": "complete",
-        "taskId": rec.task_id,
-        "status": rec.status.as_str(),
-        "ttl": rec.ttl_ms,
-        "createdAt": iso8601(rec.created_at_ms),
-        "lastUpdatedAt": iso8601(rec.updated_at_ms),
-        "pollInterval": TASK_POLL_INTERVAL_MS,
-        "statusMessage": rec.status_msg,
-        "progress": progress,
-        "statusMessages": status_messages,
-    })
-}
+/// The terminal `result` payload shapes, `build_result`, and the task wire
+/// objects (`task_handle_json`, `task_wire_json`) live in [`crate::wire`] —
+/// they are JSON projections, and the core stays serde-free. The monitor
+/// below serializes through `wire::`.
 
 // -------------------------------------------------------------- monitor
 
@@ -317,11 +256,11 @@ pub fn spawn_task_monitor<F: Fetcher + 'static>(
             let reason = pipe.paused_reason().await;
             let msg = status_message(status, reason.as_deref(), hb.as_deref(), &snap);
             let counters_json =
-                serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string());
+                serde_json::to_string(&snap.wire()).unwrap_or_else(|_| "{}".to_string());
             let changed = status != last_status || msg != last_msg;
             if changed || status.is_terminal() {
                 let result = if status.is_terminal() {
-                    Some(build_result(status, &snap).to_string())
+                    Some(crate::wire::build_result(status, &snap).to_string())
                 } else {
                     None
                 };
@@ -421,12 +360,12 @@ mod tests {
     #[test]
     fn build_result_shapes() {
         let s = snap(0, 0, 4, 1);
-        let c = build_result(TaskStatus::Completed, &s);
+        let c = crate::wire::build_result(TaskStatus::Completed, &s);
         assert_eq!(c["status"], "completed");
         assert_eq!(c["counters"]["completed"], 4);
-        let f = build_result(TaskStatus::Failed, &s);
+        let f = crate::wire::build_result(TaskStatus::Failed, &s);
         assert_eq!(f["error"]["code"], -32603);
-        let x = build_result(TaskStatus::Cancelled, &s);
+        let x = crate::wire::build_result(TaskStatus::Cancelled, &s);
         assert_eq!(x["status"], "cancelled");
     }
 
@@ -443,14 +382,14 @@ mod tests {
             ttl_ms: TASK_TTL_MS,
             result_json: None,
         };
-        let h = task_handle_json(&rec);
+        let h = crate::wire::task_handle_json(&rec);
         assert_eq!(h["taskId"], "gen_deadbeef");
         assert_eq!(h["status"], "working");
         assert_eq!(h["ttl"], 86_400_000);
         assert_eq!(h["createdAt"], "2024-01-01T00:00:00.000Z");
         assert_eq!(h["pollInterval"], 1000);
 
-        let w = task_wire_json(&rec, &["task#1 started".to_string()]);
+        let w = crate::wire::task_wire_json(&rec, &["task#1 started".to_string()]);
         assert_eq!(w["resultType"], "complete");
         assert_eq!(w["taskId"], "gen_deadbeef");
         assert_eq!(w["progress"]["queued"], 2);

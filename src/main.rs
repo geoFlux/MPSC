@@ -62,6 +62,7 @@ use mpsc_mcp::pipeline::{
 use mpsc_mcp::store::Store;
 use mpsc_mcp::tasks::{self, TaskRecord, TaskStatus};
 use mpsc_mcp::tree::{CrawlBudget, ChildItem, ErrorPolicy};
+use mpsc_mcp::wire;
 
 /// Capacity of the true-push notifier channel. Heartbeats are mirrored onto it
 /// fire-and-forget (try_send); the stdio loop drains it as fast as it writes,
@@ -437,10 +438,11 @@ impl Server {
                 // plain client gets the bare report, as before. The
                 // handshake latch covers clients that declared tasks at
                 // discover and ride only progressToken afterwards.
+                let wire = json!(rep.wire());
                 if wants_tasks(params) || self.client_tasks_seen.load(Ordering::SeqCst) {
-                    self.start_task(json!(rep), queue_id).await
+                    self.start_task(wire, queue_id).await
                 } else {
-                    tool_text(json!(rep))
+                    tool_text(wire)
                 }
             }
             "enqueue_tree" => {
@@ -532,7 +534,7 @@ impl Server {
                 let rep = self
                     .poll_with_cancel(id, self.pipe.poll(max_items, wait_ms))
                     .await;
-                tool_text(json!(rep))
+                tool_text(json!(rep.wire()))
             }
             "poll_until" => {
                 let max_items = args
@@ -554,12 +556,12 @@ impl Server {
                 let rep = self
                     .poll_with_cancel(id, self.pipe.poll_until(cond, max_items, wait_ms))
                     .await;
-                tool_text(json!(rep))
+                tool_text(json!(rep.wire()))
             }
             "cancel_queue" => {
                 let reason = args.get("reason").and_then(|v| v.as_str()).map(String::from);
                 let rep = self.pipe.cancel(reason).await;
-                tool_text(json!(rep))
+                tool_text(json!(rep.wire()))
             }
             "get_payload" => {
                 let Some(job_id) = args.get("job_id").and_then(|v| v.as_i64()) else {
@@ -672,7 +674,7 @@ impl Server {
             queue_id: queue_id.unwrap_or_else(|| "default".to_string()),
             status: TaskStatus::Working,
             status_msg: Some(tasks::status_message(TaskStatus::Working, None, None, &snap)),
-            counters_json: serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string()),
+            counters_json: serde_json::to_string(&snap.wire()).unwrap_or_else(|_| "{}".to_string()),
             created_at_ms: now,
             updated_at_ms: now,
             ttl_ms: tasks::TASK_TTL_MS,
@@ -687,7 +689,7 @@ impl Server {
             _ => Map::new(),
         };
         out.insert("resultType".to_string(), json!("task"));
-        out.insert("task".to_string(), tasks::task_handle_json(&rec));
+        out.insert("task".to_string(), wire::task_handle_json(&rec));
         out.insert("taskId".to_string(), json!(task_id));
         out.insert(
             "_meta".to_string(),
@@ -713,7 +715,7 @@ impl Server {
                     return Err(err_jsonrpc(-32602, &format!("unknown task: {task_id}")));
                 };
                 let msgs = self.pipe.heartbeat_texts(20).await;
-                Ok(tasks::task_wire_json(&rec, &msgs))
+                Ok(wire::task_wire_json(&rec, &msgs))
             }
             "tasks/list" => {
                 let recs = store
@@ -722,7 +724,7 @@ impl Server {
                     .map_err(|e| err_jsonrpc(-32603, &format!("store read failed: {e}")))?;
                 Ok(json!({
                     "resultType": "complete",
-                    "tasks": recs.iter().map(|r| tasks::task_wire_json(r, &[])).collect::<Vec<_>>(),
+                    "tasks": recs.iter().map(|r| wire::task_wire_json(r, &[])).collect::<Vec<_>>(),
                     "_meta": { META_SERVER_INFO_KEY: self.server_info() },
                 }))
             }
@@ -785,7 +787,7 @@ impl Server {
                                 &task_id,
                                 TaskStatus::Working.as_str(),
                                 Some(&msg),
-                                &serde_json::to_string(&snap)
+                                &serde_json::to_string(&snap.wire())
                                     .unwrap_or_else(|_| "{}".to_string()),
                                 None,
                             )
@@ -793,7 +795,7 @@ impl Server {
                         let rec2 =
                             store.task_get(task_id).await.ok().flatten().unwrap_or(rec);
                         let msgs = self.pipe.heartbeat_texts(20).await;
-                        Ok(tasks::task_wire_json(&rec2, &msgs))
+                        Ok(wire::task_wire_json(&rec2, &msgs))
                     }
                     "cancel" => self.task_cancel(&store, task_id).await,
                     other => Err(err_jsonrpc(
@@ -828,19 +830,19 @@ impl Server {
             .await;
         let snap = self.pipe.counter_snapshot();
         let msg = tasks::status_message(TaskStatus::Cancelled, None, None, &snap);
-        let result = tasks::build_result(TaskStatus::Cancelled, &snap).to_string();
+        let result = wire::build_result(TaskStatus::Cancelled, &snap).to_string();
         let _ = store
             .task_update(
                 &task_id,
                 TaskStatus::Cancelled.as_str(),
                 Some(&msg),
-                &serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string()),
+                &serde_json::to_string(&snap.wire()).unwrap_or_else(|_| "{}".to_string()),
                 Some(&result),
             )
             .await;
         let rec2 = store.task_get(task_id).await.ok().flatten().unwrap_or(rec);
         let msgs = self.pipe.heartbeat_texts(20).await;
-        Ok(tasks::task_wire_json(&rec2, &msgs))
+        Ok(wire::task_wire_json(&rec2, &msgs))
     }
 }
 

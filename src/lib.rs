@@ -16,7 +16,9 @@ macro_rules! logln {
 }
 
 pub mod fetch;
+pub mod job;
 pub mod pipeline;
 pub mod store;
 pub mod tasks;
 pub mod tree;
+pub mod wire;
