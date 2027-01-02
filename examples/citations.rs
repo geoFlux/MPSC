@@ -1,33 +1,36 @@
-//! examples/citations.rs — a hierarchical job.
+//! examples/citations.rs — a dynamic hierarchical job.
 //!
 //! Fetch the seed paper → extract its citations → fan out one fetch task per
-//! citation → extract the citations *of those* → fetch the grandchildren,
-//! deduplicated against everything already fetched.
+//! citation → each fetched paper extracts *its* citations → fan out the
+//! grandchildren, deduplicated against everything already fetched.
 //!
-//! The shape, in sections (sections run in insertion order, so each section
-//! boundary is a barrier — no explicit `.then()` needed):
+//! Nothing is declared. The builder has exactly one task — the root. It
+//! spawns an extraction child via `TaskCtx::add_task`; every extraction task
+//! reads its paper's reference list, dedupes the citations against the
+//! seen-set, and fans out one fetch child per new citation; every fetch task
+//! spawns its own extraction child when it lands. The graph is discovered at
+//! runtime, wave by wave — the generator contract of the crawl machinery
+//! (spec §6: yields discovered by the running wave, claimed at the boundary,
+//! pulled by the next wave) inside the job surface itself.
 //!
-//!   getting papers (1)
+//!   getting papers (1)                      ← the only declared task
 //!   └ extracting citations
-//!     └ getting paper 002 … 006        (the fan-out, parallel)
-//!       └ extracting citations          (per fetched paper)
-//!         └ getting citation N paper 002 …   (grandchildren, dedupe'd)
+//!     └ getting paper 002 … 006             (the fan-out, parallel)
+//!       └ extracting citations              (per fetched paper)
+//!         └ getting citation N paper 002 …  (grandchildren, dedupe'd)
 //!
-//! The mock corpus is known up front, and `JobBuilder` is a static builder —
-//! so this is a *declared* crawl: the graph is expanded before `start()`, the
-//! same way `enqueue_tree` takes a declared wave on the MCP side. A runtime-
-//! discovered crawl (the orchestrator reads digests and enqueues children)
-//! is the dynamic twin of this example.
+//! Depth is the wave number: a task's assigned sequence.
 //!
 //! `cargo run --release --example citations`
 
 use std::{
     collections::HashSet,
     fmt::Write as _,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use mpsc_mcp::job::{JobBuilder, TaskCtx, TaskStatus};
+use mpsc_mcp::job::{JobBuilder, JobError, TaskCtx, TaskInfo, TaskStatus};
 
 const LIMIT: usize = 4;
 const BAR_WIDTH: usize = 30;
@@ -83,7 +86,7 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn live_time(t: &mpsc_mcp::job::TaskInfo) -> String {
+fn live_time(t: &TaskInfo) -> String {
     match t.status {
         TaskStatus::Running => match t.start_ms {
             Some(start) => fmt_time(now_ms().saturating_sub(start).max(0) as u64),
@@ -96,6 +99,8 @@ fn live_time(t: &mpsc_mcp::job::TaskInfo) -> String {
 // ------------------------------------------------------------------- corpus
 
 /// The mock paper graph: (id, title, cited paper ids). Ids 7..12 are leaves.
+/// The crawl "discovers" this graph through the extractors — the builder
+/// never sees it.
 fn corpus() -> Vec<(u32, &'static str, Vec<u32>)> {
     vec![
         (1, "Attention Is All You Need (mostly)", vec![2, 3, 4, 5, 6]),
@@ -121,21 +126,22 @@ fn cites_of(papers: &[(u32, &'static str, Vec<u32>)], id: u32) -> Vec<u32> {
         .unwrap_or_default()
 }
 
-// --------------------------------------------------------------- task defs
+// ---------------------------------------------------------- crawl task defs
+//
+// Shared crawl state: the seen-set (dedupe, seeded with the root) and the
+// duplicate log. Every spawned task clones the Arcs — the seen-set is the
+// crawl's SeenSet from tree.rs, living in the example instead of the runner.
 
-/// One node of the declared task tree, kept in registration order so the
-/// renderer can indent each row by tree depth.
-struct Node {
-    name: String,
-    depth: usize,
-}
+type Papers = Arc<Vec<(u32, &'static str, Vec<u32>)>>;
+type Seen = Arc<Mutex<HashSet<u32>>>;
+type Dups = Arc<Mutex<Vec<u32>>>;
 
 async fn fetch_paper(
     ctx: TaskCtx,
     id: u32,
     ms: u64,
     warn_404: bool,
-) -> Result<(), mpsc_mcp::job::JobError> {
+) -> Result<(), JobError> {
     ctx.status(&format!("fetching paper {id:03}"));
     tokio::time::sleep(Duration::from_millis(ms / 2)).await;
     if warn_404 {
@@ -146,26 +152,88 @@ async fn fetch_paper(
     Ok(())
 }
 
-async fn extract_cites(
-    ctx: TaskCtx,
-    note: String,
+/// Fetch one paper, then spawn its extraction child. This is the fan-out
+/// node: it exists only because some extractor discovered this citation.
+fn spawn_fetch(ctx: &TaskCtx, name: &str, id: u32, papers: Papers, seen: Seen, dups: Dups) {
+    let warn_404 = id == 12;
+    let ms = (600 + (id % 4) * 250) as u64;
+    ctx.add_task(name, move |ctx: TaskCtx| {
+        let (papers, seen, dups) = (papers.clone(), seen.clone(), dups.clone());
+        async move {
+            fetch_paper(ctx.clone(), id, ms, warn_404).await?;
+            spawn_extract(&ctx, id, papers, seen, dups, 500, false);
+            Ok(())
+        }
+    });
+}
+
+/// Extract one paper's citations: read the reference list, dedupe the
+/// citations against the seen-set (second sightings are logged, task-runner
+/// style), and fan out one fetch child per new citation. A leaf paper finds
+/// nothing and the crawl stops here.
+///
+/// `root` marks the seed paper's extraction: its children are the top-level
+/// `getting paper NNN` tasks; deeper extractions name theirs
+/// `getting citation K paper NNN`.
+fn spawn_extract(
+    ctx: &TaskCtx,
+    id: u32,
+    papers: Papers,
+    seen: Seen,
+    dups: Dups,
     ms: u64,
-) -> Result<(), mpsc_mcp::job::JobError> {
-    ctx.status("reading reference list");
-    tokio::time::sleep(Duration::from_millis(ms)).await;
-    ctx.status(&note);
-    Ok(())
+    root: bool,
+) {
+    ctx.add_task("extracting citations", move |ctx: TaskCtx| {
+        let (papers, seen, dups) = (papers.clone(), seen.clone(), dups.clone());
+        async move {
+            ctx.status("reading reference list");
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+
+            let cites = cites_of(&papers, id);
+            if cites.is_empty() {
+                ctx.status("no citations");
+                return Ok::<(), JobError>(());
+            }
+
+            let mut fresh = Vec::new();
+            {
+                let mut seen = seen.lock().unwrap();
+                let mut dups = dups.lock().unwrap();
+                for &c in &cites {
+                    if seen.insert(c) {
+                        fresh.push(c);
+                    } else {
+                        dups.push(c);
+                    }
+                }
+            }
+            ctx.status(&format!("{} citations found", fresh.len()));
+
+            for (k, &c) in fresh.iter().enumerate() {
+                let name = if root {
+                    format!("getting paper {c:03}")
+                } else {
+                    format!("getting citation {} paper {id:03}", k + 1)
+                };
+                spawn_fetch(&ctx, &name, c, papers.clone(), seen.clone(), dups.clone());
+            }
+            Ok(())
+        }
+    });
 }
 
 // --------------------------------------------------------------------- main
 
 /// One rendered tree row — shared by the live frame and the final tree.
-/// Glyph: green ✔ finished, yellow ⚠ finished-with-warnings, red ✖ errored,
-/// magenta ⊘ canceled, yellow ▶ running, dim ○ waiting. Note: the warning
-/// text yellow, the error message red, the last status text dim.
-fn tree_row(node: &Node, t: &mpsc_mcp::job::TaskInfo) -> String {
-    let indent = "  ".repeat(node.depth);
-    let branch = if node.depth == 0 { "" } else { "└ " };
+/// Depth is the task's assigned sequence minus one (the wave it was claimed
+/// in). Glyph: green ✔ finished, yellow ⚠ finished-with-warnings, red ✖
+/// errored, magenta ⊘ canceled, yellow ▶ running, dim ○ waiting. Note: the
+/// warning text yellow, the error message red, the last status text dim.
+fn tree_row(t: &TaskInfo) -> String {
+    let depth = (t.sequence as usize).saturating_sub(1);
+    let indent = "  ".repeat(depth);
+    let branch = if depth == 0 { "" } else { "└ " };
     let note = if !t.warnings.is_empty() {
         paint(YELLOW, &t.warnings.join("; "))
     } else if t.status == TaskStatus::Errored {
@@ -190,7 +258,7 @@ fn tree_row(node: &Node, t: &mpsc_mcp::job::TaskInfo) -> String {
     };
     format!(
         "{indent}{branch}{g} {} {}  {}\n",
-        paint(CYAN, &format!("{:<30}", node.name)),
+        paint(CYAN, &format!("{:<30}", t.name)),
         live_time(t),
         note,
     )
@@ -198,94 +266,35 @@ fn tree_row(node: &Node, t: &mpsc_mcp::job::TaskInfo) -> String {
 
 #[tokio::main]
 async fn main() {
-    let papers = corpus();
+    // Crawl state: the seen-set (seeded with the root) and the dedupe log.
+    let papers: Papers = Arc::new(corpus());
+    let seen: Seen = Arc::new(Mutex::new(HashSet::from([1])));
+    let dups: Dups = Arc::new(Mutex::new(Vec::new()));
 
-    let mut nodes: Vec<Node> = Vec::new();
-    let mut builder = JobBuilder::new().limit_in_flight(LIMIT);
-
-    // wave 0 — the seed paper.
-    nodes.push(Node { name: "getting papers (1)".into(), depth: 0 });
-    builder = builder
-        .section("papers")
-        .task("getting papers (1)", |ctx: TaskCtx| async move {
-            fetch_paper(ctx, 1, 1400, false).await
-        });
-
-    // wave 1 — extract the seed's citations.
-    let seed_cites = cites_of(&papers, 1);
-    let note = format!("{} citations found", seed_cites.len());
-    nodes.push(Node { name: "extracting citations".into(), depth: 1 });
-    builder = builder.section("extract").task("extracting citations", move |ctx: TaskCtx| {
-        let note = note.clone();
-        async move { extract_cites(ctx, note, 700).await }
-    });
-
-    // wave 2 — fan out: one fetch per citation, all parallel.
-    let mut seen: HashSet<u32> = HashSet::from([1]);
-    let mut wave1: Vec<u32> = Vec::new();
-    for &c in &seed_cites {
-        if seen.insert(c) {
-            wave1.push(c);
-        }
-    }
-    builder = builder.section("fetch cited");
-    for &c in &wave1 {
-        let name = format!("getting paper {c:03}");
-        nodes.push(Node { name: name.clone(), depth: 2 });
-        let warn_404 = c == 12;
-        let ms = (600 + (c % 4) * 250) as u64;
-        builder = builder.task(&name, move |ctx: TaskCtx| async move {
-            fetch_paper(ctx, c, ms, warn_404).await
-        });
-    }
-
-    // wave 3 — extract the citations of every fetched paper.
-    builder = builder.section("extract cited");
-    for &c in &wave1 {
-        let cs = cites_of(&papers, c);
-        nodes.push(Node { name: "extracting citations".into(), depth: 3 });
-        let note = if cs.is_empty() {
-            "no citations".to_string()
-        } else {
-            format!("{} citations found", cs.len())
-        };
-        builder = builder.task("extracting citations", move |ctx: TaskCtx| {
-            let note = note.clone();
-            async move { extract_cites(ctx, note, 500).await }
-        });
-    }
-
-    // wave 4 — fetch the grandchildren, deduped against everything already
-    // fetched (paper 007 is cited by both 002 and 003; 008 and 012 by two
-    // parents each — the second sighting is dropped, task-runner style).
-    let mut dups = Vec::new();
-    builder = builder.section("fetch citations");
-    for &c in &wave1 {
-        for (k, &g) in cites_of(&papers, c).iter().enumerate() {
-            if !seen.insert(g) {
-                dups.push(g);
-                continue;
+    // The whole declared graph: one root task. Everything below it is
+    // discovered at runtime.
+    let (p, s, d) = (papers.clone(), seen.clone(), dups.clone());
+    let handle = JobBuilder::new()
+        .limit_in_flight(LIMIT)
+        .section("crawl")
+        .task("getting papers (1)", move |ctx: TaskCtx| {
+            let (papers, seen, dups) = (p.clone(), s.clone(), d.clone());
+            async move {
+                fetch_paper(ctx.clone(), 1, 1400, false).await?;
+                spawn_extract(&ctx, 1, papers, seen, dups, 700, true);
+                Ok(())
             }
-            let name = format!("getting citation {} paper {c:03}", k + 1);
-            nodes.push(Node { name: name.clone(), depth: 4 });
-            let warn_404 = g == 12;
-            let ms = (600 + (g % 4) * 250) as u64;
-            builder = builder.task(&name, move |ctx: TaskCtx| async move {
-                fetch_paper(ctx, g, ms, warn_404).await
-            });
-        }
-    }
+        })
+        .start();
 
-    let total = nodes.len();
-    let handle = builder.start();
     let t0 = Instant::now();
     let mut last_lines: usize = 0;
 
-    // Live frame: the whole declared tree, every node always visible, so the
-    // frame height is fixed — rows only change glyph/time/status as the job
-    // walks the levels.
+    // Live frame: the tree as it's discovered — new rows appear the moment
+    // a wave claims them, so the frame *grows* with the crawl.
     loop {
         let infos = handle.infos();
+        let total = infos.len();
         let done = infos
             .iter()
             .filter(|i| i.status == TaskStatus::Finished)
@@ -296,15 +305,15 @@ async fn main() {
             frame,
             "{} {}\n  {}  {}  {}  {}\n\n",
             paint(BOLD, "research job"),
-            paint(DIM, "papers → citations → papers → citations (deduped)"),
+            paint(DIM, "papers → citations → papers → citations (discovered, deduped)"),
             bar(done, total),
             paint(YELLOW, &format!("running {}", infos.iter().filter(|i| i.status == TaskStatus::Running).count())),
             paint(DIM, &format!("queued {}", total - done - infos.iter().filter(|i| i.status == TaskStatus::Running).count())),
             paint(DIM, &format!("limit {LIMIT}")),
         );
 
-        for (node, t) in nodes.iter().zip(infos.iter()) {
-            let _ = write!(frame, "{}", tree_row(node, t));
+        for t in &infos {
+            let _ = write!(frame, "{}", tree_row(t));
         }
 
         // log-update: go up last_lines, clear to end of screen, print.
@@ -327,9 +336,11 @@ async fn main() {
 
     let total_s = t0.elapsed().as_secs_f64();
     let infos = handle.infos();
+    let total = infos.len();
     let done_count = infos.iter().filter(|i| i.status == TaskStatus::Finished).count();
     let failed_count = infos.iter().filter(|i| i.status == TaskStatus::Errored).count();
     let canceled_count = infos.iter().filter(|i| i.status == TaskStatus::Canceled).count();
+    let dups = dups.lock().unwrap().clone();
 
     println!();
     println!(
@@ -360,7 +371,7 @@ async fn main() {
     }
 
     // ------------------------------------------------------ the final tree
-    // The whole declared tree with final icons and colors — the frame's
+    // The whole discovered tree with final icons and colors — the frame's
     // last render, printed for the record.
 
     println!();
@@ -369,8 +380,8 @@ async fn main() {
         paint(BOLD, &paint(DIM, " final tree ")),
         paint(DIM, &format!("{total} nodes")),
     );
-    for (node, t) in nodes.iter().zip(infos.iter()) {
-        print!("{}", tree_row(node, t));
+    for t in &infos {
+        print!("{}", tree_row(t));
     }
 
     std::process::exit(if result.error.is_some() { 1 } else { 0 });
