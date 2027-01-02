@@ -27,6 +27,14 @@ const LIMIT: usize = 10;
 const BAR_WIDTH: usize = 30;
 const RECENT_ROWS: usize = 6;
 
+/// The scripted outcome of one page fetch.
+#[derive(Clone, Copy)]
+enum Outcome {
+    Ok,
+    Warn404,
+    Err500,
+}
+
 // ------------------------------------------------------------------- colors
 // picocolors, but raw: no dependency. Each helper is a no-op-ish passthrough
 // when the terminal is dumb enough to ignore escapes.
@@ -89,15 +97,25 @@ fn fmt_live_time(t: &mpsc_mcp::job::TaskInfo, now: i64) -> String {
 
 /// 100 tasks, durations cycling 1..10s so every duration appears 10 times.
 /// Each task sets status text at the halfway mark, exactly like the TS demo.
-/// Page 042 is the one that 404s: it warns and still finishes, so the job
-/// completes with one aggregated warning.
-async fn dummy_task(ctx: TaskCtx, seconds: u64, is_404: bool) -> Result<(), mpsc_mcp::job::JobError> {
+/// Page 042 404s (warns, still finishes). Page 017 hard-errors partway
+/// through: the job cancels on the first task error — the 404 warning is
+/// soft, the error is fail-fast.
+async fn dummy_task(
+    ctx: TaskCtx,
+    seconds: u64,
+    outcome: Outcome,
+) -> Result<(), mpsc_mcp::job::JobError> {
     ctx.status(&format!("pretending to work ({seconds}s)"));
     tokio::time::sleep(Duration::from_millis(seconds * 500)).await;
-    ctx.status("finishing up");
-    if is_404 {
-        ctx.warn("404 error page not found");
+    match outcome {
+        Outcome::Ok => {}
+        Outcome::Warn404 => ctx.warn("404 error page not found"),
+        Outcome::Err500 => {
+            ctx.status("upstream returned 500");
+            return Err(mpsc_mcp::job::JobError::new("500 internal server error"));
+        }
     }
+    ctx.status("finishing up");
     tokio::time::sleep(Duration::from_millis(seconds * 500)).await;
     Ok(())
 }
@@ -110,11 +128,15 @@ async fn main() {
     for i in 0..TOTAL {
         let seconds = 1 + (i % 10) as u64;
         let name = format!("get page {:03}", i);
-        let is_404 = i == 42;
+        let outcome = match i {
+            42 => Outcome::Warn404,
+            17 => Outcome::Err500,
+            _ => Outcome::Ok,
+        };
         // The closure only needs the position for the duration; the display
         // name is whatever was registered with .task().
         builder = builder.task(&name, move |ctx: TaskCtx| async move {
-            dummy_task(ctx, seconds, is_404).await
+            dummy_task(ctx, seconds, outcome).await
         });
     }
     let handle = builder.start();
