@@ -234,6 +234,35 @@ async fn main() {
             );
         }
 
+        // Warnings as they land: every task that has emitted one so far,
+        // listed with its message.
+        let warned: Vec<_> = infos
+            .iter()
+            .filter(|t| !t.warnings.is_empty())
+            .collect();
+        let _ = write!(
+            frame,
+            "\n{}\n",
+            paint(
+                BOLD,
+                &paint(DIM, &format!(" warnings ({}) ", warned.iter().map(|t| t.warnings.len()).sum::<usize>()))
+            )
+        );
+        if warned.is_empty() {
+            let _ = write!(frame, "{}\n", paint(DIM, "  (none)"));
+        }
+        for t in &warned {
+            for w in &t.warnings {
+                let _ = write!(
+                    frame,
+                    "  {} {}  {}\n",
+                    paint(YELLOW, "⚠"),
+                    paint(CYAN, &format!("{:<18}", t.name)),
+                    paint(YELLOW, w),
+                );
+            }
+        }
+
         // log-update: go up last_lines, clear to end of screen, print.
         if last_lines > 0 {
             print!("\x1b[{last_lines}F\x1b[J");
