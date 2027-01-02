@@ -7,11 +7,11 @@
 //! The shape, in sections (sections run in insertion order, so each section
 //! boundary is a barrier — no explicit `.then()` needed):
 //!
-//!   seed             fetch 001
-//!   extract          001 cites            (reads the reference list)
-//!   fetch cited      001/002 … 001/006    (the fan-out, parallel)
-//!   extract cited    001/002 cites …      (second level of extraction)
-//!   fetch cited²     001/002/007 …        (grandchildren, dedupe'd)
+//!   getting papers (1)
+//!   └ extracting citations
+//!     └ getting paper 002 … 006        (the fan-out, parallel)
+//!       └ extracting citations          (per fetched paper)
+//!         └ getting citation N paper 002 …   (grandchildren, dedupe'd)
 //!
 //! The mock corpus is known up front, and `JobBuilder` is a static builder —
 //! so this is a *declared* crawl: the graph is expanded before `start()`, the
@@ -190,7 +190,7 @@ fn tree_row(node: &Node, t: &mpsc_mcp::job::TaskInfo) -> String {
     };
     format!(
         "{indent}{branch}{g} {} {}  {}\n",
-        paint(CYAN, &format!("{:<20}", node.name)),
+        paint(CYAN, &format!("{:<30}", node.name)),
         live_time(t),
         note,
     )
@@ -204,18 +204,18 @@ async fn main() {
     let mut builder = JobBuilder::new().limit_in_flight(LIMIT);
 
     // wave 0 — the seed paper.
-    nodes.push(Node { name: "001".into(), depth: 0 });
+    nodes.push(Node { name: "getting papers (1)".into(), depth: 0 });
     builder = builder
-        .section("seed")
-        .task("001", |ctx: TaskCtx| async move {
+        .section("papers")
+        .task("getting papers (1)", |ctx: TaskCtx| async move {
             fetch_paper(ctx, 1, 1400, false).await
         });
 
     // wave 1 — extract the seed's citations.
     let seed_cites = cites_of(&papers, 1);
     let note = format!("{} citations found", seed_cites.len());
-    nodes.push(Node { name: "001 cites".into(), depth: 1 });
-    builder = builder.section("extract").task("001 cites", move |ctx: TaskCtx| {
+    nodes.push(Node { name: "extracting citations".into(), depth: 1 });
+    builder = builder.section("extract").task("extracting citations", move |ctx: TaskCtx| {
         let note = note.clone();
         async move { extract_cites(ctx, note, 700).await }
     });
@@ -230,7 +230,7 @@ async fn main() {
     }
     builder = builder.section("fetch cited");
     for &c in &wave1 {
-        let name = format!("001/{c:03}");
+        let name = format!("getting paper {c:03}");
         nodes.push(Node { name: name.clone(), depth: 2 });
         let warn_404 = c == 12;
         let ms = (600 + (c % 4) * 250) as u64;
@@ -242,15 +242,14 @@ async fn main() {
     // wave 3 — extract the citations of every fetched paper.
     builder = builder.section("extract cited");
     for &c in &wave1 {
-        let name = format!("001/{c:03} cites");
         let cs = cites_of(&papers, c);
-        nodes.push(Node { name: name.clone(), depth: 3 });
+        nodes.push(Node { name: "extracting citations".into(), depth: 3 });
         let note = if cs.is_empty() {
             "no citations".to_string()
         } else {
             format!("{} citations found", cs.len())
         };
-        builder = builder.task(&name, move |ctx: TaskCtx| {
+        builder = builder.task("extracting citations", move |ctx: TaskCtx| {
             let note = note.clone();
             async move { extract_cites(ctx, note, 500).await }
         });
@@ -260,14 +259,14 @@ async fn main() {
     // fetched (paper 007 is cited by both 002 and 003; 008 and 012 by two
     // parents each — the second sighting is dropped, task-runner style).
     let mut dups = Vec::new();
-    builder = builder.section("fetch cited²");
+    builder = builder.section("fetch citations");
     for &c in &wave1 {
-        for &g in &cites_of(&papers, c) {
+        for (k, &g) in cites_of(&papers, c).iter().enumerate() {
             if !seen.insert(g) {
                 dups.push(g);
                 continue;
             }
-            let name = format!("001/{c:03}/{g:03}");
+            let name = format!("getting citation {} paper {c:03}", k + 1);
             nodes.push(Node { name: name.clone(), depth: 4 });
             let warn_404 = g == 12;
             let ms = (600 + (g % 4) * 250) as u64;
@@ -297,7 +296,7 @@ async fn main() {
             frame,
             "{} {}\n  {}  {}  {}  {}\n\n",
             paint(BOLD, "research job"),
-            paint(DIM, "seed → extract → fanout → extract → fanout (deduped)"),
+            paint(DIM, "papers → citations → papers → citations (deduped)"),
             bar(done, total),
             paint(YELLOW, &format!("running {}", infos.iter().filter(|i| i.status == TaskStatus::Running).count())),
             paint(DIM, &format!("queued {}", total - done - infos.iter().filter(|i| i.status == TaskStatus::Running).count())),
