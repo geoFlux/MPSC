@@ -89,10 +89,15 @@ fn fmt_live_time(t: &mpsc_mcp::job::TaskInfo, now: i64) -> String {
 
 /// 100 tasks, durations cycling 1..10s so every duration appears 10 times.
 /// Each task sets status text at the halfway mark, exactly like the TS demo.
-async fn dummy_task(ctx: TaskCtx, seconds: u64) -> Result<(), mpsc_mcp::job::JobError> {
+/// Page 042 is the one that 404s: it warns and still finishes, so the job
+/// completes with one aggregated warning.
+async fn dummy_task(ctx: TaskCtx, seconds: u64, is_404: bool) -> Result<(), mpsc_mcp::job::JobError> {
     ctx.status(&format!("pretending to work ({seconds}s)"));
     tokio::time::sleep(Duration::from_millis(seconds * 500)).await;
     ctx.status("finishing up");
+    if is_404 {
+        ctx.warn("404 error page not found");
+    }
     tokio::time::sleep(Duration::from_millis(seconds * 500)).await;
     Ok(())
 }
@@ -104,11 +109,12 @@ async fn main() {
     let mut builder = JobBuilder::new().limit_in_flight(LIMIT).section("pool");
     for i in 0..TOTAL {
         let seconds = 1 + (i % 10) as u64;
-        let name = format!("getting page {:03}", i);
+        let name = format!("get page {:03}", i);
+        let is_404 = i == 42;
         // The closure only needs the position for the duration; the display
         // name is whatever was registered with .task().
         builder = builder.task(&name, move |ctx: TaskCtx| async move {
-            dummy_task(ctx, seconds).await
+            dummy_task(ctx, seconds, is_404).await
         });
     }
     let handle = builder.start();
@@ -120,9 +126,18 @@ async fn main() {
     // cursor up N lines, clear down, print the new frame (log-update's trick).
     loop {
         let infos = handle.infos();
-        let done = infos.iter().filter(|i| i.status == TaskStatus::Finished).count();
-        let failed = infos.iter().filter(|i| i.status == TaskStatus::Errored).count();
-        let canceled = infos.iter().filter(|i| i.status == TaskStatus::Canceled).count();
+        let done = infos
+            .iter()
+            .filter(|i| i.status == TaskStatus::Finished)
+            .count();
+        let failed = infos
+            .iter()
+            .filter(|i| i.status == TaskStatus::Errored)
+            .count();
+        let canceled = infos
+            .iter()
+            .filter(|i| i.status == TaskStatus::Canceled)
+            .count();
         let settled = done + failed + canceled;
 
         let elapsed = t0.elapsed().as_secs_f64();
@@ -149,9 +164,16 @@ async fn main() {
             },
         );
         if canceled > 0 {
-            let _ = write!(frame, "  {}", paint(MAGENTA, &format!("canceled {canceled}")));
+            let _ = write!(
+                frame,
+                "  {}",
+                paint(MAGENTA, &format!("canceled {canceled}"))
+            );
         }
-        let running_count = infos.iter().filter(|i| i.status == TaskStatus::Running).count();
+        let running_count = infos
+            .iter()
+            .filter(|i| i.status == TaskStatus::Running)
+            .count();
         let queued = TOTAL - settled - running_count;
         let _ = write!(
             frame,
@@ -160,7 +182,14 @@ async fn main() {
             paint(DIM, &format!("queued {queued}")),
         );
 
-        let _ = write!(frame, "{}\n", paint(BOLD, &paint(DIM, &format!(" running ({running_count}/{LIMIT}) "))));
+        let _ = write!(
+            frame,
+            "{}\n",
+            paint(
+                BOLD,
+                &paint(DIM, &format!(" running ({running_count}/{LIMIT}) "))
+            )
+        );
         let mut running: Vec<_> = infos
             .iter()
             .filter(|i| i.status == TaskStatus::Running)
@@ -180,7 +209,11 @@ async fn main() {
             );
         }
 
-        let _ = write!(frame, "\n{}\n", paint(BOLD, &paint(DIM, " recently finished ")));
+        let _ = write!(
+            frame,
+            "\n{}\n",
+            paint(BOLD, &paint(DIM, " recently finished "))
+        );
         let mut recent: Vec<_> = infos
             .iter()
             .filter(|i| i.status == TaskStatus::Finished)
@@ -223,9 +256,18 @@ async fn main() {
 
     let total_s = t0.elapsed().as_secs_f64();
     let infos = handle.infos();
-    let done_count = infos.iter().filter(|i| i.status == TaskStatus::Finished).count();
-    let failed_count = infos.iter().filter(|i| i.status == TaskStatus::Errored).count();
-    let canceled_count = infos.iter().filter(|i| i.status == TaskStatus::Canceled).count();
+    let done_count = infos
+        .iter()
+        .filter(|i| i.status == TaskStatus::Finished)
+        .count();
+    let failed_count = infos
+        .iter()
+        .filter(|i| i.status == TaskStatus::Errored)
+        .count();
+    let canceled_count = infos
+        .iter()
+        .filter(|i| i.status == TaskStatus::Canceled)
+        .count();
 
     println!();
     println!(
@@ -241,7 +283,10 @@ async fn main() {
         );
     }
     if canceled_count > 0 {
-        println!("  {}", paint(MAGENTA, &format!("canceled:  {canceled_count}")));
+        println!(
+            "  {}",
+            paint(MAGENTA, &format!("canceled:  {canceled_count}"))
+        );
     }
     println!("  cancelled: {}", result.cancelled);
     println!("  warnings:  {}", result.warnings.len());
