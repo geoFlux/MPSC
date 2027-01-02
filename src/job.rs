@@ -32,6 +32,13 @@
 //!   via `tokio::select!`, and a cancelled-or-never-claimed task lands in
 //!   `Canceled` without running (task-runner's `if (!isCanceled)` gate).
 //! - the in-flight ref counter becomes a `Semaphore` permit.
+//! - **dynamic expansion**: `TaskCtx::add_task(name, f)` lets a running task
+//!   spawn children mid-job — the generator pattern of `tree.rs` (a pull-
+//!   based state machine whose yields are pushed into the backlog as they
+//!   are discovered) applied to the job surface. Children join the *current*
+//!   section as the next sequence wave, so a crawl can discover its own
+//!   graph: an extraction task reads its paper's citations and fans out one
+//!   fetch child per citation, no declared tree required.
 //!
 //! The unit of work is a boxed async closure — `Fn(TaskCtx) -> Future<Output =
 //! Result<(), JobError>>`. Like the TS `TaskFunc`, the task's *value* is
@@ -50,7 +57,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Mutex,
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -217,6 +224,57 @@ impl TaskCtx {
     pub fn token(&self) -> CancellationToken {
         self.state.cancel.clone()
     }
+
+    /// Spawn a child task mid-run — the generator's yield, applied to the
+    /// job surface (spec §6's crawl machinery, minus the wire). Children
+    /// join the *current* section as the next sequence wave: the spawner's
+    /// wave drains first, then every child added during it runs together as
+    /// one parallel group, and children those add form the following wave.
+    ///
+    /// This is how a crawl expands at runtime — an extraction task reads its
+    /// paper's citations and fans out one fetch child per citation, without
+    /// anybody declaring the graph. Returns the child's registry index.
+    pub fn add_task<F, Fut>(&self, name: &str, f: F) -> usize
+    where
+        F: Fn(TaskCtx) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), JobError>> + Send + 'static,
+    {
+        let run: TaskFn = Arc::new(move |ctx: TaskCtx| Box::pin(f(ctx)));
+        // Lock order is defs → infos → dispatched, everywhere.
+        let mut defs = self.state.defs.lock().unwrap();
+        let mut infos = self.state.infos.lock().unwrap();
+        let mut dispatched = self.state.dispatched.lock().unwrap();
+        let section = self.state.cur_section.lock().unwrap().clone();
+        // The next wave of the currently-draining section: every child
+        // added during this wave claims the same sequence, so parallel
+        // siblings share one row.
+        let seq = self.state.cur_wave.load(Ordering::SeqCst).saturating_add(1);
+        let index = defs.len();
+        defs.push(TaskDef {
+            index,
+            name: name.to_string(),
+            section: section.clone(),
+            seq,
+            pending: true,
+            run,
+        });
+        infos.push(TaskInfo {
+            name: name.to_string(),
+            section_name: section,
+            sequence: seq,
+            enter_ms: now_ms(),
+            start_ms: None,
+            finish_ms: None,
+            status: TaskStatus::Waiting,
+            status_text: None,
+            error_count: 0,
+            error: None,
+            task_time_ms: 0,
+            warnings: Vec::new(),
+        });
+        dispatched.push(false);
+        index
+    }
 }
 
 // ------------------------------------------------------------------ internals
@@ -232,6 +290,10 @@ struct TaskDef {
     name: String,
     section: String,
     seq: u32,
+    /// Spawned via `TaskCtx::add_task`: section and the next wave's sequence
+    /// are claimed at spawn time; the runner's wave boundary flips `pending`
+    /// to make the task eligible for its claimed wave.
+    pending: bool,
     run: TaskFn,
 }
 
@@ -239,6 +301,18 @@ struct JobState {
     /// Parallel to the def list; index-addressed so tasks update their own
     /// slot without a lookup.
     infos: Mutex<Vec<TaskInfo>>,
+    /// Live task registry — the static defs plus everything `add_task`
+    /// appended while the job runs.
+    defs: Mutex<Vec<TaskDef>>,
+    /// Parallel to `defs`: has the runner dispatched this def to a wave?
+    dispatched: Mutex<Vec<bool>>,
+    /// The section the runner is currently draining (what `add_task`
+    /// children attach to).
+    cur_section: Mutex<String>,
+    /// The sequence of the wave currently draining — `add_task` children
+    /// claim `wave + 1` immediately (display-correct from registration),
+    /// and the boundary flips them from pending to eligible together.
+    cur_wave: AtomicU32,
     cancel: CancellationToken,
     /// First error seen — job fail-fast (the TS `error` variable).
     first_error: Mutex<Option<JobError>>,
@@ -314,6 +388,7 @@ impl JobBuilder {
             name: name.to_string(),
             section: self.section.clone(),
             seq: self.seq,
+            pending: false,
             run,
         });
         self
@@ -352,7 +427,6 @@ impl Job {
     /// `JobAlreadyCompleted` guards are structural here: `start` consumes
     /// the builder/job, so a second start has nothing to consume.
     pub fn start(self) -> JobHandle {
-        let total = self.defs.len();
         let enter = now_ms();
         let infos = self
             .defs
@@ -373,15 +447,20 @@ impl Job {
             })
             .collect();
         let (done, done_rx) = watch::channel(pending());
+        let n_static = self.defs.len();
         let state = Arc::new(JobState {
             infos: Mutex::new(infos),
+            defs: Mutex::new(self.defs),
+            dispatched: Mutex::new(vec![false; n_static]),
+            cur_section: Mutex::new(String::new()),
+            cur_wave: AtomicU32::new(0),
             cancel: CancellationToken::new(),
             first_error: Mutex::new(None),
             done,
             done_sent: AtomicBool::new(false),
         });
-        tokio::spawn(run_all(Arc::clone(&state), self.defs, self.max_in_flight));
-        JobHandle { state, done: done_rx, total }
+        tokio::spawn(run_all(Arc::clone(&state), self.max_in_flight));
+        JobHandle { state, done: done_rx }
     }
 }
 
@@ -445,37 +524,107 @@ async fn run_one(state: Arc<JobState>, def: TaskDef, sem: Option<Arc<Semaphore>>
     }
 }
 
-/// The `TaskListRunner`: sections in insertion order (sequential), sequence
-/// groups ascending within a section, same-sequence tasks in parallel
-/// (JoinSet — the `Promise.all` row), then the aggregate `JobResult`.
-async fn run_all(state: Arc<JobState>, defs: Vec<TaskDef>, max_in_flight: usize) {
+/// The `TaskListRunner`, with a twist the TS original didn't have: the def
+/// registry is **live**. Sections run in insertion order (sequential), and
+/// within a section the lowest undispatched sequence runs as one parallel
+/// wave (the `Promise.all` row). After each wave drains, everything
+/// `add_task`-ed during it is assigned to this section as the *next*
+/// sequence wave — so the section doesn't end until the dynamic backlog it
+/// spawned has itself drained. The generator contract of `tree.rs` in one
+/// loop: yields (children) are discovered by the wave, assigned at the
+/// boundary, and pulled by the next iteration.
+async fn run_all(state: Arc<JobState>, max_in_flight: usize) {
     let sem = if max_in_flight > 0 {
         Some(Arc::new(Semaphore::new(max_in_flight)))
     } else {
         None
     };
 
-    let mut sections: Vec<String> = Vec::new();
-    for d in &defs {
-        if !sections.contains(&d.section) {
-            sections.push(d.section.clone());
-        }
-    }
-
-    for sec in sections {
-        let mut seqs: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-        for (idx, d) in defs.iter().enumerate() {
-            if d.section == sec {
-                seqs.entry(d.seq).or_default().push(idx);
+    // Section order: insertion order over the static defs. Dynamic tasks
+    // never open a section — they attach to whatever is draining.
+    let sections: Vec<String> = {
+        let defs = state.defs.lock().unwrap();
+        let mut secs: Vec<String> = Vec::new();
+        for d in defs.iter() {
+            if !secs.contains(&d.section) {
+                secs.push(d.section.clone());
             }
         }
-        for (_seq, idxs) in seqs {
+        secs
+    };
+
+    'sections: for sec in sections {
+        *state.cur_section.lock().unwrap() = sec.clone();
+
+        loop {
+            // The next wave: the lowest undispatched sequence in this
+            // section, dispatched together.
+            let wave = {
+                let defs = state.defs.lock().unwrap();
+                let mut dispatched = state.dispatched.lock().unwrap();
+                let mut by_seq: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+                for (i, d) in defs.iter().enumerate() {
+                    if d.section == sec && !d.pending && !dispatched[i] {
+                        by_seq.entry(d.seq).or_default().push(i);
+                    }
+                }
+                let next = by_seq.into_iter().next();
+                if let Some((_, idxs)) = &next {
+                    for i in idxs {
+                        dispatched[*i] = true;
+                    }
+                }
+                next
+            };
+            let Some((seq, idxs)) = wave else {
+                break; // section drained, nothing pending was added
+            };
+            state.cur_wave.store(seq, Ordering::SeqCst);
+
             let mut set = JoinSet::new();
             for idx in idxs {
-                set.spawn(run_one(Arc::clone(&state), defs[idx].clone(), sem.clone()));
+                let def = state.defs.lock().unwrap()[idx].clone();
+                set.spawn(run_one(Arc::clone(&state), def, sem.clone()));
             }
             while let Some(joined) = set.join_next().await {
                 let _ = joined; // per-task outcomes live in TaskInfo, not here
+            }
+
+            // Wave boundary — the generator's yield point. Children claimed
+            // the next sequence at spawn time; the boundary flips them from
+            // pending to eligible, and the section rescans.
+            {
+                let mut defs = state.defs.lock().unwrap();
+                for d in defs.iter_mut() {
+                    if d.section == sec && d.pending {
+                        d.pending = false;
+                    }
+                }
+            }
+
+            // Fail-fast / external cancel: stop pulling waves; the sweep
+            // below lands everything never dispatched as Canceled.
+            if state.cancel.is_cancelled() {
+                break;
+            }
+        }
+
+        if state.cancel.is_cancelled() {
+            break 'sections;
+        }
+    }
+
+    // Sweep: tasks that never reached a wave (cancelled mid-job — static
+    // tasks of later sections, or dynamic children assigned after the
+    // cancel) land Canceled without running.
+    {
+        let defs = state.defs.lock().unwrap();
+        let mut infos = state.infos.lock().unwrap();
+        let now = now_ms();
+        for d in defs.iter() {
+            if infos[d.index].status == TaskStatus::Waiting {
+                infos[d.index].status = TaskStatus::Canceled;
+                infos[d.index].finish_ms = Some(now);
             }
         }
     }
@@ -505,11 +654,11 @@ async fn run_all(state: Arc<JobState>, defs: Vec<TaskDef>, max_in_flight: usize)
 pub struct JobHandle {
     state: Arc<JobState>,
     done: watch::Receiver<JobResult>,
-    total: usize,
 }
 
 impl JobHandle {
-    /// Snapshot of every task's info, in builder order.
+    /// Snapshot of every task's info, in registration order (static defs
+    /// first, then everything `add_task` appended, in discovery order).
     pub fn infos(&self) -> Vec<TaskInfo> {
         self.state.infos.lock().unwrap().clone()
     }
@@ -525,15 +674,21 @@ impl JobHandle {
             .cloned()
     }
 
+    /// Tasks known to the job — grows as tasks `add_task` children.
+    pub fn total(&self) -> usize {
+        self.state.defs.lock().unwrap().len()
+    }
+
     /// Completion percentage — `Math.floor(complete / total * 100)` of
-    /// `Job.sync`'s progress subscription.
+    /// `Job.sync`'s progress subscription, against the *live* total.
     pub fn progress(&self) -> u8 {
+        let total = self.total();
         let infos = self.state.infos.lock().unwrap();
-        if self.total == 0 {
+        if total == 0 {
             return 0;
         }
         let done = infos.iter().filter(|i| i.status.is_terminal()).count();
-        ((done * 100 / self.total).min(100)) as u8
+        ((done * 100 / total).min(100)) as u8
     }
 
     /// Cancel the job (the token). In-flight tasks abort at their next await
