@@ -31,7 +31,9 @@ const RECENT_ROWS: usize = 6;
 #[derive(Clone, Copy)]
 enum Outcome {
     Ok,
+    /// 404 before the fetch completes, 500 after it does — both soft warns.
     Warn404,
+    Warn500,
     Err500,
 }
 
@@ -97,23 +99,30 @@ fn fmt_live_time(t: &mpsc_mcp::job::TaskInfo, now: i64) -> String {
 
 /// 100 tasks, durations cycling 1..10s so every duration appears 10 times.
 /// Each task sets status text at the halfway mark, exactly like the TS demo.
-/// Page 042 404s (warns, still finishes). Page 017 hard-errors partway
-/// through: the job cancels on the first task error — the 404 warning is
-/// soft, the error is fail-fast.
+/// Page 042 warns '404 error page not found' before fetching, page 073 warns
+/// '500 internal server error' after — two soft warnings. Page 017
+/// hard-errors partway through: the job cancels on the first task error —
+/// warns are soft, the error is fail-fast.
 async fn dummy_task(
     ctx: TaskCtx,
     seconds: u64,
     outcome: Outcome,
 ) -> Result<(), mpsc_mcp::job::JobError> {
-    ctx.status(&format!("pretending to work ({seconds}s)"));
+    match outcome {
+        Outcome::Warn404 => {
+            ctx.status("fetching");
+            ctx.warn("404 error page not found");
+        }
+        _ => ctx.status(&format!("pretending to work ({seconds}s)")),
+    }
     tokio::time::sleep(Duration::from_millis(seconds * 500)).await;
     match outcome {
-        Outcome::Ok => {}
-        Outcome::Warn404 => ctx.warn("404 error page not found"),
+        Outcome::Warn500 => ctx.warn("500 internal server error"),
         Outcome::Err500 => {
             ctx.status("upstream returned 500");
             return Err(mpsc_mcp::job::JobError::new("500 internal server error"));
         }
+        _ => {}
     }
     ctx.status("finishing up");
     tokio::time::sleep(Duration::from_millis(seconds * 500)).await;
@@ -130,6 +139,7 @@ async fn main() {
         let name = format!("get page {:03}", i);
         let outcome = match i {
             42 => Outcome::Warn404,
+            73 => Outcome::Warn500,
             17 => Outcome::Err500,
             _ => Outcome::Ok,
         };
@@ -364,6 +374,52 @@ async fn main() {
         println!(
             "    cascade: {} canceled before finishing",
             paint(MAGENTA, &canceled_count.to_string()),
+        );
+    }
+
+    // --------------------------------------------------- final task roster
+    // Every task and its final status + message, collected from the job.
+
+    println!();
+    println!(
+        "{} {}",
+        paint(BOLD, &paint(DIM, " final task roster ")),
+        paint(DIM, &format!("{} tasks", TOTAL)),
+    );
+    for t in &infos {
+        let (glyph, note) = match t.status {
+            TaskStatus::Finished => (
+                paint(GREEN, glyph(&t.status)),
+                if t.warnings.is_empty() {
+                    "completed successfully".to_string()
+                } else {
+                    t.warnings.join("; ")
+                },
+            ),
+            TaskStatus::Errored => (
+                paint(RED, glyph(&t.status)),
+                t.error
+                    .as_ref()
+                    .map(|e| e.message.clone())
+                    .unwrap_or_else(|| "errored".to_string()),
+            ),
+            TaskStatus::Canceled => (
+                paint(MAGENTA, glyph(&t.status)),
+                if t.start_ms.is_some() {
+                    "canceled mid-flight".to_string()
+                } else {
+                    "canceled before starting".to_string()
+                },
+            ),
+            TaskStatus::Running => (paint(YELLOW, glyph(&t.status)), "running".to_string()),
+            TaskStatus::Waiting => (paint(DIM, glyph(&t.status)), "queued".to_string()),
+        };
+        println!(
+            "  {} {} {:>5}  {}",
+            glyph,
+            paint(CYAN, &format!("{:<18}", t.name)),
+            fmt_task_time(t.task_time_ms),
+            note,
         );
     }
 
